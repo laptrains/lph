@@ -1,0 +1,33 @@
+# Go编译输出
+*.exe
+*.out
+*.o
+*.so
+*.dylib
+*.test
+*.prof
+
+# 二进制文件
+greet.exe
+
+# IDE配置
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# 操作系统文件
+.DS_Store
+Thumbs.db
+
+# 临时文件
+*.tmp
+*.log
+
+# 依赖目录
+vendor/
+node_modules/
+
+# 配置文件（除非需要共享）
+.env
+*.env.local
