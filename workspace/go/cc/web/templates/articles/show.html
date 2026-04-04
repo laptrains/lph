@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{.title}}</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+    <link rel="stylesheet" href="/static/css/style.css">
+    <style>
+        .article-content {
+            line-height: 1.8;
+            font-size: 1.1rem;
+        }
+        .article-content img {
+            max-width: 100%;
+            height: auto;
+        }
+        .article-content pre {
+            background-color: #f8f9fa;
+            padding: 1rem;
+            border-radius: 0.5rem;
+            overflow-x: auto;
+        }
+        .article-content code {
+            background-color: #f8f9fa;
+            padding: 0.2rem 0.4rem;
+            border-radius: 0.3rem;
+            font-size: 0.9em;
+        }
+    </style>
+</head>
+<body>
+    <nav class="navbar navbar-expand-lg navbar-dark bg-dark">
+        <div class="container">
+            <a class="navbar-brand" href="/">个人博客</a>
+            <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarNav">
+                <span class="navbar-toggler-icon"></span>
+            </button>
+            <div class="collapse navbar-collapse" id="navbarNav">
+                <ul class="navbar-nav">
+                    <li class="nav-item">
+                        <a class="nav-link" href="/">首页</a>
+                    </li>
+                    <li class="nav-item">
+                        <a class="nav-link active" href="/articles">文章</a>
+                    </li>
+                    <li class="nav-item">
+                        <a class="nav-link" href="/categories">分类</a>
+                    </li>
+                    <li class="nav-item">
+                        <a href="/articles/{{.article.ID}}/edit" class="nav-link">编辑</a>
+                    </li>
+                </ul>
+            </div>
+        </div>
+    </nav>
+
+    <div class="container mt-4">
+        <article>
+            <header class="mb-4">
+                <div class="d-flex justify-content-between align-items-start">
+                    <div>
+                        <h1>{{.article.Title}}</h1>
+                        <div class="text-muted mb-3">
+                            <small>
+                                {{if .article.Category}}
+                                <span class="badge bg-secondary">{{.article.Category.Name}}</span>
+                                {{end}}
+                                {{range .article.Tags}}
+                                <span class="badge bg-light text-dark">{{.Name}}</span>
+                                {{end}}
+                                · 发布于 {{.article.CreatedAt.Format "2006-01-02 15:04"}}
+                                · 阅读 {{.article.ViewCount}}
+                            </small>
+                        </div>
+                    </div>
+                    <div>
+                        <a href="/articles/{{.article.ID}}/edit" class="btn btn-outline-primary btn-sm">编辑</a>
+                        <form action="/articles/{{.article.ID}}/delete" method="POST" class="d-inline">
+                            <button type="submit" class="btn btn-outline-danger btn-sm" onclick="return confirm('确定删除这篇文章吗？')">删除</button>
+                        </form>
+                    </div>
+                </div>
+            </header>
+
+            <div class="article-content mb-5">
+                {{.article.ContentHTML | safeHTML}}
+            </div>
+
+            <div class="border-top pt-4">
+                <h5>评论 ({{len .article.Comments}})</h5>
+                {{if .article.Comments}}
+                <div class="mt-3">
+                    {{range .article.Comments}}
+                    <div class="card mb-2">
+                        <div class="card-body">
+                            <div class="d-flex justify-content-between align-items-start">
+                                <strong>{{.Author}}</strong>
+                                <div class="d-flex align-items-center">
+                                    <small class="text-muted me-2">{{.CreatedAt.Format "2006-01-02 15:04"}}</small>
+                                    <form action="/articles/{{$.article.ID}}/comments/{{.ID}}/delete" method="POST" class="d-inline">
+                                        <button type="submit" class="btn btn-sm btn-outline-danger" onclick="return confirm('确定删除这条评论吗？')">删除</button>
+                                    </form>
+                                </div>
+                            </div>
+                            <p class="card-text mt-2">{{.Content}}</p>
+                        </div>
+                    </div>
+                    {{end}}
+                </div>
+                {{else}}
+                <p class="text-muted">暂无评论</p>
+                {{end}}
+
+                <div class="mt-4">
+                    <h6>添加评论</h6>
+                    <form action="/articles/{{.article.ID}}/comments" method="POST">
+                        <div class="mb-3">
+                            <input type="text" class="form-control" name="author" placeholder="您的姓名" required>
+                        </div>
+                        <div class="mb-3">
+                            <textarea class="form-control" name="content" rows="3" placeholder="评论内容" required></textarea>
+                        </div>
+                        <button type="submit" class="btn btn-primary">提交评论</button>
+                    </form>
+                </div>
+            </div>
+        </article>
+    </div>
+
+    <footer class="bg-dark text-white py-4 mt-5">
+        <div class="container text-center">
+            <p>&copy; 2026 个人博客系统</p>
+        </div>
+    </footer>
+
+    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
+</body>
+</html>

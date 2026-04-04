@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{.title}}</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+    <link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body>
+    <nav class="navbar navbar-expand-lg navbar-dark bg-dark">
+        <div class="container">
+            <a class="navbar-brand" href="/">个人博客</a>
+            <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarNav">
+                <span class="navbar-toggler-icon"></span>
+            </button>
+            <div class="collapse navbar-collapse" id="navbarNav">
+                <ul class="navbar-nav">
+                    <li class="nav-item">
+                        <a class="nav-link" href="/">首页</a>
+                    </li>
+                    <li class="nav-item">
+                        <a class="nav-link" href="/articles">文章</a>
+                    </li>
+                    <li class="nav-item">
+                        <a class="nav-link" href="/categories">分类</a>
+                    </li>
+                    <li class="nav-item">
+                        <a class="nav-link active" href="/tags">标签</a>
+                    </li>
+                </ul>
+            </div>
+        </div>
+    </nav>
+
+    <div class="container mt-4">
+        <div class="d-flex justify-content-between align-items-center mb-4">
+            <h1>{{.title}}</h1>
+            <a href="/tags/new" class="btn btn-primary">新建标签</a>
+        </div>
+
+        {{if .tags}}
+        <div class="row">
+            {{range .tags}}
+            <div class="col-md-6 mb-4">
+                <div class="card h-100">
+                    <div class="card-body">
+                        <h5 class="card-title">{{.Name}}</h5>
+                        <p class="card-text text-muted">
+                            <small>URL标识: {{.Slug}}</small>
+                        </p>
+                        <div class="d-flex justify-content-between align-items-center">
+                            <small class="text-muted">
+                                创建于 {{.CreatedAt.Format "2006-01-02"}}
+                                · 文章 {{len .Articles}} 篇
+                            </small>
+                            <div>
+                                <a href="/tags/{{.ID}}/edit" class="btn btn-sm btn-outline-primary">编辑</a>
+                                <form action="/tags/{{.ID}}/delete" method="POST" class="d-inline">
+                                    <button type="submit" class="btn btn-sm btn-outline-danger" onclick="return confirm('确定删除这个标签吗？')">删除</button>
+                                </form>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            {{end}}
+        </div>
+        {{else}}
+        <div class="text-center py-5">
+            <h4>还没有标签</h4>
+            <p class="text-muted">创建第一个标签吧！</p>
+            <a href="/tags/new" class="btn btn-primary">新建标签</a>
+        </div>
+        {{end}}
+    </div>
+
+    <footer class="bg-dark text-white py-4 mt-5">
+        <div class="container text-center">
+            <p>&copy; 2026 个人博客系统</p>
+        </div>
+    </footer>
+
+    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
+</body>
+</html>

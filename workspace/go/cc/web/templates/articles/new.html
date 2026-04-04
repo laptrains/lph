@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{.title}}</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+    <link rel="stylesheet" href="/static/css/style.css">
+    <style>
+        .form-label {
+            font-weight: 500;
+        }
+    </style>
+</head>
+<body>
+    <nav class="navbar navbar-expand-lg navbar-dark bg-dark">
+        <div class="container">
+            <a class="navbar-brand" href="/">个人博客</a>
+            <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarNav">
+                <span class="navbar-toggler-icon"></span>
+            </button>
+            <div class="collapse navbar-collapse" id="navbarNav">
+                <ul class="navbar-nav">
+                    <li class="nav-item">
+                        <a class="nav-link" href="/">首页</a>
+                    </li>
+                    <li class="nav-item">
+                        <a class="nav-link active" href="/articles">文章</a>
+                    </li>
+                    <li class="nav-item">
+                        <a class="nav-link" href="/categories">分类</a>
+                    </li>
+                </ul>
+            </div>
+        </div>
+    </nav>
+
+    <div class="container mt-4">
+        <div class="row justify-content-center">
+            <div class="col-lg-10">
+                <div class="d-flex justify-content-between align-items-center mb-4">
+                    <h1>{{.title}}</h1>
+                    <a href="/articles" class="btn btn-secondary">返回列表</a>
+                </div>
+
+                <form action="/articles" method="POST">
+                    <div class="mb-3">
+                        <label for="title" class="form-label">标题 *</label>
+                        <input type="text" class="form-control" id="title" name="title" required>
+                    </div>
+
+                    <div class="mb-3">
+                        <label for="slug" class="form-label">URL标识符 (slug) *</label>
+                        <input type="text" class="form-control" id="slug" name="slug" required>
+                        <div class="form-text">用于文章URL的唯一标识，只包含字母、数字和连字符</div>
+                    </div>
+
+                    <div class="row">
+                        <div class="col-md-6 mb-3">
+                            <label for="category_id" class="form-label">分类</label>
+                            <select class="form-select" id="category_id" name="category_id">
+                                <option value="">无分类</option>
+                                {{range .categories}}
+                                <option value="{{.ID}}">{{.Name}}</option>
+                                {{end}}
+                            </select>
+                        </div>
+                        <div class="col-md-6 mb-3">
+                            <label class="form-label">标签</label>
+                            <div class="border rounded p-2" style="max-height: 150px; overflow-y: auto;">
+                                {{range .tags}}
+                                <div class="form-check">
+                                    <input class="form-check-input" type="checkbox" name="tag_ids[]" value="{{.ID}}" id="tag_{{.ID}}">
+                                    <label class="form-check-label" for="tag_{{.ID}}">{{.Name}}</label>
+                                </div>
+                                {{else}}
+                                <p class="text-muted mb-0">暂无标签，请先创建标签</p>
+                                {{end}}
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="mb-3">
+                        <label for="content_md" class="form-label">内容 (Markdown) *</label>
+                        <textarea class="form-control" id="content_md" name="content_md" rows="15" required></textarea>
+                        <div class="form-text">支持Markdown语法</div>
+                    </div>
+
+                    <div class="mb-3 form-check">
+                        <input type="checkbox" class="form-check-input" id="is_published" name="is_published" checked>
+                        <label class="form-check-label" for="is_published">立即发布</label>
+                    </div>
+
+                    <div class="d-grid gap-2 d-md-flex justify-content-md-end">
+                        <button type="submit" class="btn btn-primary">保存文章</button>
+                        <a href="/articles" class="btn btn-secondary">取消</a>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+
+    <footer class="bg-dark text-white py-4 mt-5">
+        <div class="container text-center">
+            <p>&copy; 2026 个人博客系统</p>
+        </div>
+    </footer>
+
+    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
+</body>
+</html>

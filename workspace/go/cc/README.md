@@ -72,23 +72,20 @@ go run main.go
 ## 技术栈
 
 ### 后端技术
-- **编程语言**：Go 1.21+
-- **Web框架**：Gin（高性能、轻量级）
+- **编程语言**：Go 1.25.0
+- **Web框架**：Gin v1.12.0（高性能、轻量级）
 - **数据库**：SQLite 3.x（单文件，零配置）
-- **ORM**：GORM v2.0+
+- **SQLite驱动**：`github.com/glebarez/sqlite`（纯Go实现，无需CGO）
+- **ORM**：GORM v1.30.0
 - **模板引擎**：Go标准库 `html/template`
-- **Markdown解析**：`github.com/yuin/goldmark`
-- **代码高亮**：`github.com/alecthomas/chroma`
-- **配置管理**：Viper（可选）
-- **日志系统**：Zap（高性能结构化日志）
+- **配置管理**：内置配置结构，环境变量支持
+- **日志系统**：Gin内置日志和标准库log包
 
 ### 前端技术
 - **HTML渲染**：服务端渲染（Go模板）
-- **CSS框架**：Bootstrap 5.3（响应式设计）
-- **JavaScript**：原生JavaScript，少量交互
-- **Markdown编辑器**：EasyMDE 或 SimpleMDE
-- **代码高亮**：Prism.js（客户端）
-- **图标库**：Font Awesome 6
+- **CSS框架**：Bootstrap 5.3 CDN（响应式设计）
+- **JavaScript**：原生JavaScript，少量交互（表单确认、导航）
+- **内容编辑**：原生HTML textarea（简单直接）
 - **字体**：系统字体
 
 ### 代码规范
@@ -104,14 +101,14 @@ personal-blog/
 ├── main.go                    # 程序入口
 ├── go.mod                     # Go模块定义
 ├── go.sum                     # 依赖校验
-├── config.toml                # 配置文件（可选）
+├── .gitignore                 # Git忽略文件
 ├── blog.db                    # SQLite数据库文件（运行时生成）
 ├── internal/                  # 内部包
+│   ├── config/                # 配置管理
+│   ├── database/              # 数据库初始化
 │   ├── handler/               # HTTP处理器
 │   ├── model/                 # 数据模型
-│   ├── repository/            # 数据访问层
-│   ├── service/               # 业务逻辑层
-│   └── util/                  # 工具函数
+│   └── server/                # HTTP服务器实现
 ├── web/                       # Web资源
 │   ├── static/                # 静态资源（CSS/JS）
 │   └── templates/             # HTML模板
@@ -120,20 +117,20 @@ personal-blog/
 
 ## 开发计划
 
-### Phase 1：基础功能（3-5天）
-1. 项目初始化，搭建基础Go Web框架
-2. SQLite数据库连接和模型定义
-3. 文章CRUD基本功能（创建、读取、更新、删除）
-4. 基础HTML模板和Bootstrap样式
-5. Markdown编辑和预览功能
+### Phase 1：基础功能 ✅ 已完成
+1. ✅ 项目初始化，搭建基础Go Web框架
+2. ✅ SQLite数据库连接和模型定义
+3. ✅ 文章CRUD基本功能（创建、读取、更新、删除）
+4. ✅ 基础HTML模板和Bootstrap样式
+5. ⚠️ Markdown编辑和预览功能（使用原生textarea简化实现）
 
-### Phase 2：增强功能（2-3天）
-1. 实现评论系统（简化版）
-2. 添加文章分类和标签管理
-3. 实现基本的文章搜索
-4. 集成代码高亮（Prism.js）
+### Phase 2：增强功能 ✅ 已完成
+1. ✅ 实现评论系统（简化版）
+2. ✅ 添加文章分类和标签管理
+3. ⚠️ 实现基本的文章搜索（暂未实现，可后续添加）
+4. ⚠️ 集成代码高亮（暂未实现，可后续添加）
 
-### Phase 3：完善功能（1-2天）
+### Phase 3：完善功能（可选）
 1. 数据导出功能（文章导出为Markdown）
 2. 数据备份恢复（SQLite文件备份）
 3. 界面优化和用户体验改进
