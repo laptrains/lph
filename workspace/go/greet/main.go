@@ -10,15 +10,14 @@ import (
 
 func main() {
 	// 压测配置
-	url := "http://localhost:8080/api/auth/register" // 目标接口
-	concurrency := 50                                // 并发协程数
-	requestPerGoroutine := 20                        // 每个协程的请求次数
+	url := "http://localhost:8080/api/articles" // 目标接口
+	concurrency := 100                          // 并发协程数
+	requestPerGoroutine := 10                   // 每个协程的请求次数
 
-	// 模拟注册请求的JSON体（根据你的接口实际参数调整）
+	// 模拟登录请求的JSON体（根据你的接口实际参数调整）
 	requestBody := []byte(`{
 		"username": "test_user_{{rand}}",
-		"password": "test_pass123",
-		"email": "test_{{rand}}@example.com"
+		"password": "test_pass123"
 	}`)
 
 	wg := sync.WaitGroup{}
@@ -43,7 +42,7 @@ func main() {
 				randStr := fmt.Sprintf("%d_%d_%d", goroutineID, j, time.Now().UnixNano())
 				body := bytes.ReplaceAll(requestBody, []byte("{{rand}}"), []byte(randStr))
 
-				// 构造POST请求
+				// 构造GET请求
 				req, err := http.NewRequest("POST", url, bytes.NewBuffer(body))
 				if err != nil {
 					fmt.Printf("协程%d 第%d次请求：构造请求失败 %v\n", goroutineID, j+1, err)

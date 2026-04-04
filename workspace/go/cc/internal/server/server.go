@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -44,11 +46,11 @@ func NewServer(cfg *config.Config, db *gorm.DB) *Server {
 		},
 	})
 
-	// 加载HTML模板
-	router.LoadHTMLGlob("web/templates/*.html")
-	router.LoadHTMLGlob("web/templates/articles/*.html")
-	router.LoadHTMLGlob("web/templates/categories/*.html")
-	router.LoadHTMLGlob("web/templates/tags/*.html")
+	// 加载HTML模板（使用跨平台路径）
+	router.LoadHTMLGlob(strings.ReplaceAll(filepath.Join("web", "templates", "*.html"), "\\", "/"))
+	router.LoadHTMLGlob(strings.ReplaceAll(filepath.Join("web", "templates", "articles", "*.html"), "\\", "/"))
+	router.LoadHTMLGlob(strings.ReplaceAll(filepath.Join("web", "templates", "categories", "*.html"), "\\", "/"))
+	router.LoadHTMLGlob(strings.ReplaceAll(filepath.Join("web", "templates", "tags", "*.html"), "\\", "/"))
 
 	srv := &Server{
 		cfg:    cfg,
