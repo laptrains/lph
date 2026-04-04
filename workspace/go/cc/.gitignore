@@ -1,0 +1,66 @@
+# 依赖目录
+node_modules/
+vendor/
+dist/
+
+# 编译输出
+*.exe
+*.dll
+*.so
+*.dylib
+*.out
+*.app
+
+# 数据库文件
+*.db
+*.sqlite
+*.sqlite3
+
+# 日志文件
+*.log
+*.log.*
+
+# 配置文件（不含示例）
+config.toml
+.env
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
+
+# 操作系统文件
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# 编辑器文件
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# 测试覆盖文件
+coverage/
+*.cover
+*.prof
+
+# 临时文件
+tmp/
+temp/
+*.tmp
+*.temp
+
+# 文档生成
+_site/
+.sass-cache/
+.jekyll-metadata
+
+# 项目特定
+blog.db
+/blog.db
+*.db-journal
