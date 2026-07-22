@@ -1,0 +1,109 @@
+type lruCache struct {
+	mu        sync.RWMutex
+	list      *list.List
+	items     map[string]*list.Element
+	maxBytes  int64
+	usedBytes int64
+}
+
+type lruEntry struct {
+	key   string
+	value Value
+}
+
+func newLRUCache(opts Options) *lruCache {
+	return &lruCache{
+		list:     list.New(),
+		items:    make(map[string]*list.Element),
+		maxBytes: opts.MaxBytes,
+	}
+}
+
+func (c *lruCache) Get(key string) (Value, bool) {
+	c.mu.RLock()
+	elem, ok := c.items[key]
+	if !ok {
+		c.mu.RUnlock()
+		return nil, false
+	}
+	val := elem.Value.(*lruEntry).value
+	c.mu.RUnlock()
+
+	c.mu.Lock()
+	if _, stillOk := c.items[key]; stillOk {
+		c.list.MoveToBack(elem)
+	}
+	c.mu.Unlock()
+
+	return val, true
+}
+
+func (c *lruCache) Set(key string, value Value) error {
+	return c.SetWithExpiration(key, value, 0)
+}
+
+func (c *lruCache) SetWithExpiration(key string, value Value, expiration time.Duration) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if elem, ok := c.items[key]; ok {
+		oldEntry := elem.Value.(*lruEntry)
+		c.usedBytes += int64(value.Len() - oldEntry.value.Len())
+		oldEntry.value = value
+		c.list.MoveToBack(elem)
+		return nil
+	}
+
+	entry := &lruEntry{key: key, value: value}
+	elem := c.list.PushBack(entry)
+	c.items[key] = elem
+	c.usedBytes += int64(len(key) + value.Len())
+
+	c.evict()
+	return nil
+}
+
+func (c *lruCache) Delete(key string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if elem, ok := c.items[key]; ok {
+		c.removeElement(elem)
+		return true
+	}
+	return false
+}
+
+func (c *lruCache) Clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.list.Init()
+	c.items = make(map[string]*list.Element)
+	c.usedBytes = 0
+}
+
+func (c *lruCache) Len() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.list.Len()
+}
+
+func (c *lruCache) Close() {}
+
+func (c *lruCache) removeElement(elem *list.Element) {
+	entry := elem.Value.(*lruEntry)
+	c.list.Remove(elem)
+	delete(c.items, entry.key)
+	c.usedBytes -= int64(len(entry.key) + entry.value.Len())
+}
+
+func (c *lruCache) evict() {
+	if c.maxBytes == 0 {
+		return
+	}
+	for c.usedBytes > c.maxBytes && c.list.Len() > 0 {
+		elem := c.list.Front()
+		if elem != nil {
+			c.removeElement(elem)
+		}
+	}
+}
