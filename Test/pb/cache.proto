@@ -1,0 +1,27 @@
+syntax="proto3";   // 用 proto3 语法
+
+package pb;  //proto内部包名
+
+option go_package="github.com/lph/go-cache/pb";// ★生成的 Go 代码属于哪个 Go 包
+
+// ---- message = 一个会在网络上传输的结构体 ----
+message Request {
+  string group = 1;   // 哪个缓存组（如 "users"）
+  string key   = 2;   // 要操作的 key
+  bytes  value = 3;   // 值（Set 时用；数字 1/2/3 是【字段编号】，不是值）
+}
+
+message ResponseForGet {
+  bytes value = 1;    // Get 返回的值
+}
+
+message ResponseForDelete {
+  bool value = 1;     // Delete 是否成功
+}
+
+// ---- service = 远程能调用哪些方法（gRPC 据此生成 server 接口 + client 桩）----
+service KamaCache {
+  rpc Get(Request)    returns (ResponseForGet);
+  rpc Set(Request)    returns (ResponseForGet);
+  rpc Delete(Request) returns (ResponseForDelete);
+}

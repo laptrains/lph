@@ -3,6 +3,7 @@ package lphcache
 import (
 	"context"
 	"errors"
+	"sync"
 
 	"github.com/lph/go-cache/singleflight"
 	"github.com/lph/go-cache/store"
@@ -31,7 +32,14 @@ type Group struct {
 	mainCache *Cache              //本地缓存
 	getter    Getter              //怎么补货
 	loader    *singleflight.Group //防止缓存击穿
+	peers     PeerPicker          //← 新增：选节点能力（接口，可为 nil = 单机模式）
 }
+
+// server.go 收到请求时只有一个字符串 req.Group ，得靠它找到对应的 *Group 。所以要有个全局表
+var (
+	groupsMu sync.RWMutex
+	groups   = make(map[string]*Group)
+)
 
 func NewGroup(name string, maxBytes int64, getter Getter) *Group {
 	if getter == nil {
@@ -40,12 +48,24 @@ func NewGroup(name string, maxBytes int64, getter Getter) *Group {
 	}
 	opts := store.NewOptions()
 	opts.MaxBytes = maxBytes
-	return &Group{
+	g := &Group{
 		name:      name,
 		mainCache: NewCache(store.LRU, opts),
 		getter:    getter,
 		loader:    &singleflight.Group{},
 	}
+	groupsMu.Lock()
+	groups[name] = g
+	groupsMu.Unlock()
+	return g
+}
+
+// RegisterPeers 注入 peers（分布式时调用；不调用就是纯单机）
+func (g *Group) Register(peer PeerPicker) {
+	if g.peers != nil { //那个 panic 守卫的作用： peers 只应被注入一次
+		panic("RegisterPeers called more than once")
+	}
+	g.peers = peer
 }
 
 func (g *Group) Get(ctx context.Context, key string) (ByteView, error) {
@@ -73,15 +93,27 @@ func (g *Group) load(ctx context.Context, key string) (ByteView, error) {
 
 // loadData 真正干活：回源 + 写回缓存。
 func (g *Group) loadData(ctx context.Context, key string) (ByteView, error) {
-	//1.真正回源逻辑
+	//0新加问peers
+	if g.peers != nil {
+		//能找到节点但不是自己的
+		if peer, ok, self := g.peers.PickPeer(key); ok && !self {
+			// 归别的节点 → gRPC 去问它，远程成功
+			if byte, err := peer.Get(g.name, key); err == nil {
+				return ByteView{byte: cloneBytes(byte)}, nil
+			}
+			//远程失败：不 return，继续往下走本地回源（降级容错）
+
+		}
+	}
+	//1. 归自己 / 无 peers / 远程失败 → 本地回源
 	bytes, err1 := g.getter.Get(ctx, key)
 	if err1 != nil {
 		return ByteView{}, err1
 	}
 
 	// 包装成只读 ByteView（cloneBytes 在 byteview.go 里）
-
 	val := ByteView{byte: cloneBytes(bytes)}
+
 	//当miss时，写回本地缓存
 	g.mainCache.Add(key, val)
 	return val, nil
@@ -89,6 +121,13 @@ func (g *Group) loadData(ctx context.Context, key string) (ByteView, error) {
 
 func (g *Group) Delete(key string) bool {
 	return g.mainCache.Delete(key)
+}
+
+// GetGroup 按名字取 Group（server.go 用它把组名翻译成 *Group）
+func GetGroup(name string) *Group {
+	groupsMu.RLock()
+	defer groupsMu.RUnlock()
+	return groups[name]
 }
 
 // Get(key)
