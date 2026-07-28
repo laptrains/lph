@@ -1,0 +1,172 @@
+
+
+## 一、当前 struct 设计的由来
+
+```go:10:16:store/lru2.go
+type lru2Store struct {
+	locks       []sync.Mutex
+	caches      [][2]*cache
+	onEvicted   func(key string, value Value)
+	cleanupTick *time.Ticker
+	mask        int32
+}
+```
+
+### 1. `caches [][2]*cache` —— 二级缓存（L1 / L2）
+
+这是整个设计的核心，模仿了 **2Q / TinyLFU** 的思路：
+
+- **L1（一级缓存）**：新写入的数据先进入 L1；
+- **L2（二级缓存）**：只有被访问过、从 L1 提升到 L2 的数据才会长期保留。
+
+```go:60:75:store/lru2.go
+// 一级命中 → 移到二级
+n1, status1, expireAt := s.caches[idx][0].del(key)
+if status1 > 0 {
+	s.caches[idx][1].put(key, n1.v, expireAt, s.onEvicted)
+	return n1.v, true
+}
+```
+
+**为什么这样设计？**
+
+普通 LRU 有个问题：**扫描抵抗性差（scan resistance）**。比如某个批量任务只访问一次的大量 key，会把真正热点的 key 挤出缓存。二级缓存可以让"只访问一次"的 key 停留在 L1，只有重复访问的 key 才进入 L2，从而保护热数据。
+
+### 2. `locks []sync.Mutex` + `mask int32` —— 分桶锁
+
+```go:54:56:store/lru2.go
+idx := hashBKRD(key) & s.mask
+s.locks[idx].Lock()
+defer s.locks[idx].Unlock()
+```
+
+把 key 空间散列到多个 bucket，每个 bucket 一把锁，**把全局锁竞争拆成桶内竞争**。这是高并发缓存的经典做法（类似 Java ConcurrentHashMap 的分段锁、Go `sync.Map` 的 bucket 设计）。
+
+`mask` 是 2 的幂减一，所以可以用位与 `&` 代替取模。
+
+### 3. `cache` 内部用数组 + 下标，不用指针/链表节点
+
+```go:234:240:store/lru2.go
+type cache struct {
+	dlnk [][2]uint16       // 手动维护双向链表
+	m    []node            // 预分配节点数组
+	hmap map[string]uint16 // 键 → 数组下标
+	last uint16
+}
+```
+
+这是为了**减少 GC 压力**：
+
+- `container/list` 的节点是堆分配的小对象，高频缓存会制造大量 `*list.Element`，加重 GC 扫描；
+- 这里把节点预分配在一个 `[]node` 里，用 `uint16` 下标当链表指针，GC 只扫描几个大数组，不扫描成千上万个离散节点。
+
+### 4. 全局原子时钟 `Now()`
+
+```go:185:202:store/lru2.go
+var clock, p, n = time.Now().UnixNano(), uint16(0), uint16(1)
+
+func Now() int64 { return atomic.LoadInt64(&clock) }
+
+func init() {
+	go func() {
+		for {
+			atomic.StoreInt64(&clock, time.Now().UnixNano())
+			// 每秒 10 次自增，减少系统调用
+		}
+	}()
+}
+```
+
+每次 `Get` 都调用 `time.Now()` 会带来系统调用开销。这里用一个后台 goroutine 维护一个**纳秒级原子时钟**，读取时只用 `atomic.LoadInt64`，在高 QPS 下能省不少 CPU。
+
+### 5. `onEvicted` —— 淘汰回调
+
+和 `lru.go` 一样，给业务方一个 hook，在数据被驱逐时做清理或持久化。
+
+---
+
+## 二、可能的替代方案
+
+| 设计点 | 当前方案 | 替代方案 | 适用场景 |
+|---|---|---|---|
+| **缓存策略** | 二级缓存（L1/L2） | 纯单级 LRU | 数据访问模式简单、代码优先 simplicity |
+| | | TinyLFU（带频率统计） | 需要更精准的流行度判断 |
+| | | FIFO / LFU / W-TinyLFU | 根据访问模式选择 |
+| **锁粒度** | 分桶 `sync.Mutex` | 单把 `sync.RWMutex` | 并发低、实现简单 |
+| | | 分桶 `sync.RWMutex` | 读多写少，可进一步提升并发 |
+| | | `sync.Map` | 读极多、写少，但LRU维护困难 |
+| | | lock-free / RCU | 极高并发，但实现复杂 |
+| **存储结构** | 数组 + 手动链表 | `container/list` | 快速实现，不在意GC |
+| | | `map + heap`（按过期时间组织） | 过期项很多，需要精确 TTL |
+| | | 跳表 / 有序 map | 需要范围查询 |
+| **过期策略** | 访问时检查 + 定时清理 | 惰性删除（只访问时检查） | 过期精度要求低 |
+| | | 主动过期（最小堆 + 定时器） | 需要精确、及时过期 |
+| **哈希函数** | BKDR | FNV-1a / xxhash / murmur3 | 更均匀、碰撞更低 |
+| **时钟源** | 后台原子时钟 | `time.Now()` | 代码更简单，精度更高 |
+
+---
+
+## 三、当前方案的 trade-off
+
+### 优势
+
+1. **并发性能好**：分桶锁把竞争限制在 bucket 内；
+2. **GC 友好**：数组预分配，避免大量小对象；
+3. **扫描抵抗**：二级缓存避免一次性访问污染热点；
+4. **时钟开销低**：原子时钟减少系统调用。
+
+### 劣势 / 风险
+
+1. **过期精度有限**：`Now()` 最多有 100ms 的误差（后台每 100ms 自增），如果业务需要精确 TTL，这会有问题；
+2. **空间固定**：每个 bucket 的 L1/L2 容量是固定的，无法弹性伸缩；
+3. **代码复杂度高**：手动链表下标、二级缓存迁移、原子时钟都增加了维护成本；
+4. **Clear/Len 的实现效率低**：
+   ```go:125:152:store/lru2.go
+   for i := range s.caches {
+       s.locks[i].Lock()
+       // walk 收集 keys
+       s.locks[i].Unlock()
+   }
+   for _, key := range keys {
+       s.Delete(key) // 又加锁、又 walk
+   }
+   ```
+   `Clear` 先遍历收集 keys 再逐个 `Delete`，遍历是 `O(n)`，而且 `Delete` 内部又做了一次 `del`，存在重复加锁和查找。
+
+---
+
+## 四、一个更简单的替代设计示例
+
+如果业务并发没那么极端，可以退化成：
+
+```go
+type simpleStore struct {
+	mu       sync.RWMutex
+	items    map[string]item
+	capacity int
+	onEvicted func(key string, value Value)
+}
+
+type item struct {
+	value    Value
+	expireAt time.Time
+}
+```
+
+- 单级 LRU + `container/list`；
+- 全局 `RWMutex`；
+- `time.Now()` 直接取时间。
+
+实现简单、可读性好，适合低并发或学习阶段。当前 `lru2Store` 更像是一个**生产级优化版本**，把 GC、锁竞争、扫描抵抗都做了专门处理。
+
+---
+
+## 五、追问建议（按学习方法论）
+
+可以顺着这些问题继续深入：
+
+1. **为什么 L1 命中后要先 `del` 再 `put` 到 L2，而不是直接移动？**
+2. **`expireAt = 0` 在这里表示"已删除"，和 `lru.go` 里的"不过期"语义冲突吗？**
+3. **`del` 函数里把节点移到链表尾部，为什么删除还要调整 LRU 顺序？**
+4. **分桶数 `BucketCount` 选多少合适？太多或太少分别有什么问题？**
+5. **全局原子时钟的 100ms 误差，对缓存一致性会有什么影响？**
