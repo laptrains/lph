@@ -18,6 +18,7 @@ type lruCache struct {
 	cleanupInterval time.Duration
 	cleanupTicker   *time.Ticker
 	closeCh         chan struct{} // 用于优雅关闭清理协程
+	closeOnce       sync.Once
 }
 
 // lruEntry 表示缓存中的一个条目
@@ -53,37 +54,21 @@ func newLRUCache(opts Options) *lruCache {
 
 // Get 获取缓存项，如果存在且未过期则返回
 func (c *lruCache) Get(key string) (Value, bool) {
-	c.mu.RLock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	elem, ok := c.items[key]
 	if !ok {
-		c.mu.RUnlock()
 		return nil, false
 	}
 
 	// 检查是否过期
 	if expTime, hasExp := c.expires[key]; hasExp && time.Now().After(expTime) {
-		c.mu.RUnlock()
-
-		// 异步删除过期项，避免在读锁内操作
-		go c.Delete(key)
-
+		c.removeElement(elem)
 		return nil, false
 	}
 
-	// 获取值并释放读锁
-	entry := elem.Value.(*lruEntry)
-	value := entry.value
-	c.mu.RUnlock()
-
-	// 更新 LRU 位置需要写锁
-	c.mu.Lock()
-	// 再次检查元素是否仍然存在（可能在获取写锁期间被其他协程删除）
-	if _, ok := c.items[key]; ok {
-		c.list.MoveToBack(elem)
-	}
-	c.mu.Unlock()
-
-	return value, true
+	c.list.MoveToBack(elem)
+	return elem.Value.(*lruEntry).value, true
 }
 
 // Set 添加或更新缓存项
@@ -219,16 +204,18 @@ func (c *lruCache) cleanupLoop() {
 
 // Close 关闭缓存，停止清理协程
 func (c *lruCache) Close() {
-	if c.cleanupTicker != nil {
-		c.cleanupTicker.Stop()
-		close(c.closeCh)
-	}
+	c.closeOnce.Do(func() {
+		if c.cleanupTicker != nil {
+			c.cleanupTicker.Stop()
+			close(c.closeCh)
+		}
+	})
 }
 
 // GetWithExpiration 获取缓存项及其剩余过期时间
 func (c *lruCache) GetWithExpiration(key string) (Value, time.Duration, bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
 
 	elem, ok := c.items[key]
 	if !ok {
