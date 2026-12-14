@@ -24,9 +24,9 @@ type PeerPicker interface {
 
 // Peer 定义了缓存节点的接口
 type Peer interface {
-	Get(group string, key string) ([]byte, error)
+	Get(ctx context.Context, group string, key string) ([]byte, error)
 	Set(ctx context.Context, group string, key string, value []byte) error
-	Delete(group string, key string) (bool, error)
+	Delete(ctx context.Context, group string, key string) (bool, error)
 	Close() error
 }
 
@@ -200,8 +200,11 @@ func (p *ClientPicker) PickPeer(key string) (Peer, bool, bool) {
 	defer p.mu.RUnlock()
 
 	if addr := p.consHash.Get(key); addr != "" {
+		if addr == p.selfAddr {
+			return nil, true, true
+		}
 		if client, ok := p.clients[addr]; ok {
-			return client, true, addr == p.selfAddr
+			return client, true, false
 		}
 	}
 	return nil, false, false

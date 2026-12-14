@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/sirupsen/logrus"
 	"github.com/youngyangyang04/KamaCache-Go/singleflight"
+	"google.golang.org/grpc/metadata"
 )
 
 var (
@@ -25,6 +27,8 @@ var ErrValueRequired = errors.New("value is required")
 
 // ErrGroupClosed 组已关闭错误
 var ErrGroupClosed = errors.New("cache group is closed")
+
+var ErrOwnerUnavailable = errors.New("cache owner unavailable")
 
 // Getter 加载键值的回调函数接口
 type Getter interface {
@@ -46,6 +50,7 @@ type Group struct {
 	mainCache  *Cache
 	peers      PeerPicker
 	loader     *singleflight.Group
+	keyLocks   [256]sync.Mutex
 	expiration time.Duration // 缓存过期时间，0表示永不过期
 	closed     int32         // 原子变量，标记组是否已关闭
 	stats      groupStats    // 统计信息
@@ -140,6 +145,22 @@ func (g *Group) Get(ctx context.Context, key string) (ByteView, error) {
 	if key == "" {
 		return ByteView{}, ErrKeyRequired
 	}
+	if peer, remote, err := g.ownerFor(key); err != nil {
+		return ByteView{}, err
+	} else if remote {
+		g.mainCache.Delete(key)
+		value, err := g.getFromPeer(forwardedContext(ctx), peer, key)
+		if err != nil {
+			atomic.AddInt64(&g.stats.peerMisses, 1)
+			return ByteView{}, err
+		}
+		atomic.AddInt64(&g.stats.peerHits, 1)
+		return value, nil
+	}
+
+	lock := g.keyLock(key)
+	lock.Lock()
+	defer lock.Unlock()
 
 	// 从本地缓存获取
 	view, ok := g.mainCache.Get(ctx, key)
@@ -167,9 +188,16 @@ func (g *Group) Set(ctx context.Context, key string, value []byte) error {
 	if len(value) == 0 {
 		return ErrValueRequired
 	}
+	if peer, remote, err := g.ownerFor(key); err != nil {
+		return err
+	} else if remote {
+		g.mainCache.Delete(key)
+		return peer.Set(forwardedContext(ctx), g.name, key, value)
+	}
 
-	// 检查是否是从其他节点同步过来的请求
-	isPeerRequest := ctx.Value("from_peer") != nil
+	lock := g.keyLock(key)
+	lock.Lock()
+	defer lock.Unlock()
 
 	// 创建缓存视图
 	view := ByteView{b: cloneBytes(value)}
@@ -179,11 +207,6 @@ func (g *Group) Set(ctx context.Context, key string, value []byte) error {
 		g.mainCache.AddWithExpiration(key, view, time.Now().Add(g.expiration))
 	} else {
 		g.mainCache.Add(key, view)
-	}
-
-	// 如果不是从其他节点同步过来的请求，且启用了分布式模式，同步到其他节点
-	if !isPeerRequest && g.peers != nil {
-		go g.syncToPeers(ctx, "set", key, value)
 	}
 
 	return nil
@@ -199,47 +222,46 @@ func (g *Group) Delete(ctx context.Context, key string) error {
 	if key == "" {
 		return ErrKeyRequired
 	}
+	if peer, remote, err := g.ownerFor(key); err != nil {
+		return err
+	} else if remote {
+		g.mainCache.Delete(key)
+		_, err := peer.Delete(forwardedContext(ctx), g.name, key)
+		return err
+	}
+
+	lock := g.keyLock(key)
+	lock.Lock()
+	defer lock.Unlock()
 
 	// 从本地缓存删除
 	g.mainCache.Delete(key)
 
-	// 检查是否是从其他节点同步过来的请求
-	isPeerRequest := ctx.Value("from_peer") != nil
-
-	// 如果不是从其他节点同步过来的请求，且启用了分布式模式，同步到其他节点
-	if !isPeerRequest && g.peers != nil {
-		go g.syncToPeers(ctx, "delete", key, nil)
-	}
-
 	return nil
 }
 
-// syncToPeers 同步操作到其他节点
-func (g *Group) syncToPeers(ctx context.Context, op string, key string, value []byte) {
+// ownerFor 返回负责该 key 的节点；单机模式由当前节点负责。
+func (g *Group) ownerFor(key string) (Peer, bool, error) {
 	if g.peers == nil {
-		return
+		return nil, false, nil
 	}
-
-	// 选择对等节点
 	peer, ok, isSelf := g.peers.PickPeer(key)
-	if !ok || isSelf {
-		return
+	if !ok {
+		return nil, false, ErrOwnerUnavailable
 	}
-
-	// 创建同步请求上下文
-	syncCtx := context.WithValue(context.Background(), "from_peer", true)
-
-	var err error
-	switch op {
-	case "set":
-		err = peer.Set(syncCtx, g.name, key, value)
-	case "delete":
-		_, err = peer.Delete(g.name, key)
+	if isSelf {
+		return nil, false, nil
 	}
-
-	if err != nil {
-		logrus.Errorf("[KamaCache] failed to sync %s to peer: %v", op, err)
+	if peer == nil {
+		return nil, false, ErrOwnerUnavailable
 	}
+	return peer, true, nil
+}
+
+func (g *Group) keyLock(key string) *sync.Mutex {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(key))
+	return &g.keyLocks[h.Sum32()%uint32(len(g.keyLocks))]
 }
 
 // Clear 清空缓存
@@ -306,21 +328,6 @@ func (g *Group) load(ctx context.Context, key string) (value ByteView, err error
 
 // loadData 实际加载数据的方法
 func (g *Group) loadData(ctx context.Context, key string) (value ByteView, err error) {
-	// 尝试从远程节点获取
-	if g.peers != nil {
-		peer, ok, isSelf := g.peers.PickPeer(key)
-		if ok && !isSelf {
-			value, err := g.getFromPeer(ctx, peer, key)
-			if err == nil {
-				atomic.AddInt64(&g.stats.peerHits, 1)
-				return value, nil
-			}
-
-			atomic.AddInt64(&g.stats.peerMisses, 1)
-			logrus.Warnf("[KamaCache] failed to get from peer: %v", err)
-		}
-	}
-
 	// 从数据源加载
 	bytes, err := g.getter.Get(ctx, key)
 	if err != nil {
@@ -333,11 +340,15 @@ func (g *Group) loadData(ctx context.Context, key string) (value ByteView, err e
 
 // getFromPeer 从其他节点获取数据
 func (g *Group) getFromPeer(ctx context.Context, peer Peer, key string) (ByteView, error) {
-	bytes, err := peer.Get(g.name, key)
+	bytes, err := peer.Get(ctx, g.name, key)
 	if err != nil {
 		return ByteView{}, fmt.Errorf("failed to get from peer: %w", err)
 	}
 	return ByteView{b: bytes}, nil
+}
+
+func forwardedContext(ctx context.Context) context.Context {
+	return metadata.AppendToOutgoingContext(ctx, "x-kama-forwarded", "1")
 }
 
 // RegisterPeers 注册PeerPicker

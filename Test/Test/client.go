@@ -57,31 +57,25 @@ func NewClient(addr string, svcName string, etcdCli *clientv3.Client) (*Client, 
 	return client, nil
 }
 
-func (c *Client) Get(group, key string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-
+func (c *Client) Get(ctx context.Context, group, key string) ([]byte, error) {
 	resp, err := c.grpcCli.Get(ctx, &pb.Request{
 		Group: group,
 		Key:   key,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("failed to get value from kamacache: %v", err)
+		return nil, fmt.Errorf("failed to get value from kamacache: %w", err)
 	}
 
 	return resp.GetValue(), nil
 }
 
-func (c *Client) Delete(group, key string) (bool, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-
+func (c *Client) Delete(ctx context.Context, group, key string) (bool, error) {
 	resp, err := c.grpcCli.Delete(ctx, &pb.Request{
 		Group: group,
 		Key:   key,
 	})
 	if err != nil {
-		return false, fmt.Errorf("failed to delete value from kamacache: %v", err)
+		return false, fmt.Errorf("failed to delete value from kamacache: %w", err)
 	}
 
 	return resp.GetValue(), nil
@@ -94,7 +88,7 @@ func (c *Client) Set(ctx context.Context, group, key string, value []byte) error
 		Value: value,
 	})
 	if err != nil {
-		return fmt.Errorf("failed to set value to kamacache: %v", err)
+		return fmt.Errorf("failed to set value to kamacache: %w", err)
 	}
 	logrus.Infof("grpc set request resp: %+v", resp)
 
