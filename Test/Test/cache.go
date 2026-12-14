@@ -13,6 +13,7 @@ import (
 // Cache 是对底层缓存存储的封装
 type Cache struct {
 	mu          sync.RWMutex
+	closeOnce   sync.Once
 	store       store.Store  // 底层存储实现
 	opts        CacheOptions // 缓存配置选项
 	hits        int64        // 缓存命中次数
@@ -29,7 +30,7 @@ type CacheOptions struct {
 	CapPerBucket uint16                              // 每个缓存桶的容量 (用于 LRU2)
 	Level2Cap    uint16                              // 二级缓存桶的容量 (用于 LRU2)
 	CleanupTime  time.Duration                       // 清理间隔
-	OnEvicted    func(key string, value store.Value) // 驱逐回调
+	OnEvicted    func(key string, value store.Value) // 在存储锁内同步调用；不得调用同一缓存的方法，包括 Close
 }
 
 // DefaultCacheOptions 返回默认的缓存配置
@@ -63,6 +64,9 @@ func (c *Cache) ensureInitialized() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	if atomic.LoadInt32(&c.closed) == 1 {
+		return
+	}
 	if c.initialized == 0 {
 		// 创建存储选项
 		storeOpts := store.Options{
@@ -92,6 +96,11 @@ func (c *Cache) Add(key string, value ByteView) {
 	}
 
 	c.ensureInitialized()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if atomic.LoadInt32(&c.closed) == 1 || c.store == nil {
+		return
+	}
 
 	if err := c.store.Set(key, value); err != nil {
 		logrus.Warnf("Failed to add key %s to cache: %v", key, err)
@@ -112,6 +121,9 @@ func (c *Cache) Get(ctx context.Context, key string) (value ByteView, ok bool) {
 
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	if atomic.LoadInt32(&c.closed) == 1 || c.store == nil {
+		return ByteView{}, false
+	}
 
 	// 从底层存储获取
 	val, found := c.store.Get(key)
@@ -142,6 +154,11 @@ func (c *Cache) AddWithExpiration(key string, value ByteView, expirationTime tim
 	}
 
 	c.ensureInitialized()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if atomic.LoadInt32(&c.closed) == 1 || c.store == nil {
+		return
+	}
 
 	// 计算过期时间
 	expiration := time.Until(expirationTime)
@@ -164,6 +181,9 @@ func (c *Cache) Delete(key string) bool {
 
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	if atomic.LoadInt32(&c.closed) == 1 || c.store == nil {
+		return false
+	}
 
 	return c.store.Delete(key)
 }
@@ -176,6 +196,9 @@ func (c *Cache) Clear() {
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if atomic.LoadInt32(&c.closed) == 1 || c.store == nil {
+		return
+	}
 
 	c.store.Clear()
 
@@ -192,32 +215,28 @@ func (c *Cache) Len() int {
 
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	if atomic.LoadInt32(&c.closed) == 1 || c.store == nil {
+		return 0
+	}
 
 	return c.store.Len()
 }
 
 // Close 关闭缓存，释放资源
 func (c *Cache) Close() {
-	// 如果已经关闭，直接返回
-	if !atomic.CompareAndSwapInt32(&c.closed, 0, 1) {
-		return
-	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	// 关闭底层存储
-	if c.store != nil {
-		if closer, ok := c.store.(interface{ Close() }); ok {
-			closer.Close()
-		}
+	c.closeOnce.Do(func() {
+		atomic.StoreInt32(&c.closed, 1)
+		c.mu.Lock()
+		oldStore := c.store
 		c.store = nil
-	}
+		atomic.StoreInt32(&c.initialized, 0)
+		c.mu.Unlock()
 
-	// 重置缓存状态
-	atomic.StoreInt32(&c.initialized, 0)
-
-	logrus.Debugf("Cache closed, hits: %d, misses: %d", atomic.LoadInt64(&c.hits), atomic.LoadInt64(&c.misses))
+		if oldStore != nil {
+			oldStore.Close()
+		}
+		logrus.Debugf("Cache closed, hits: %d, misses: %d", atomic.LoadInt64(&c.hits), atomic.LoadInt64(&c.misses))
+	})
 }
 
 // Stats 返回缓存统计信息

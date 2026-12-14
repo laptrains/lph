@@ -146,12 +146,11 @@ func (m *Map) Get(key string) string {
 	}
 
 	node := m.hashMap[m.keys[idx]]
-	m.mu.RUnlock()
-
 	m.countMu.Lock()
 	m.nodeCounts[node]++
 	m.countMu.Unlock()
 	atomic.AddInt64(&m.totalRequests, 1)
+	m.mu.RUnlock()
 
 	return node
 }

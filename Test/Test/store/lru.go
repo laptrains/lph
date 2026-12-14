@@ -18,6 +18,7 @@ type lruCache struct {
 	cleanupInterval time.Duration
 	cleanupTicker   *time.Ticker
 	closeCh         chan struct{} // 用于优雅关闭清理协程
+	cleanupDone     chan struct{}
 	closeOnce       sync.Once
 }
 
@@ -43,6 +44,7 @@ func newLRUCache(opts Options) *lruCache {
 		onEvicted:       opts.OnEvicted,
 		cleanupInterval: cleanupInterval,
 		closeCh:         make(chan struct{}),
+		cleanupDone:     make(chan struct{}),
 	}
 
 	// 启动定期清理协程
@@ -190,6 +192,7 @@ func (c *lruCache) evict() {
 
 // cleanupLoop 定期清理过期缓存的协程
 func (c *lruCache) cleanupLoop() {
+	defer close(c.cleanupDone)
 	for {
 		select {
 		case <-c.cleanupTicker.C:
@@ -210,6 +213,7 @@ func (c *lruCache) Close() {
 			close(c.closeCh)
 		}
 	})
+	<-c.cleanupDone
 }
 
 // GetWithExpiration 获取缓存项及其剩余过期时间

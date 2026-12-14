@@ -33,7 +33,8 @@ type Options struct {
 	CapPerBucket    uint16 // 每个桶的容量（用于 lru-2）
 	Level2Cap       uint16 // lru-2 中二级缓存的容量（用于 lru-2）
 	CleanupInterval time.Duration
-	OnEvicted       func(key string, value Value)
+	// OnEvicted 在存储锁内同步调用；回调不得调用同一个 Store 的方法，包括 Close。
+	OnEvicted func(key string, value Value)
 }
 
 func NewOptions() Options {

@@ -13,6 +13,39 @@ func TestLRUCloseIsIdempotent(t *testing.T) {
 	c.Close()
 }
 
+func TestLRUCloseWaitsForCleanup(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	c := newLRUCache(Options{
+		CleanupInterval: time.Millisecond,
+		OnEvicted:       func(string, Value) { close(started); <-release },
+	})
+	if err := c.SetWithExpiration("expired", testValue("v"), time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		close(release)
+		c.Close()
+		t.Fatal("cleanup callback did not run")
+	}
+	closed := make(chan struct{})
+	go func() { c.Close(); close(closed) }()
+	select {
+	case <-closed:
+		close(release)
+		t.Fatal("Close returned before cleanup finished")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("Close did not return after cleanup finished")
+	}
+}
+
 func TestLRUGetWithExpirationUsesExclusiveLock(t *testing.T) {
 	c := newLRUCache(Options{CleanupInterval: time.Hour})
 	defer c.Close()
@@ -63,4 +96,22 @@ func TestLRUConcurrentReadsWritesAndExpiration(t *testing.T) {
 		}(worker)
 	}
 	wg.Wait()
+}
+
+func TestLRUExpiredReadThenRefreshKeepsNewValue(t *testing.T) {
+	c := newLRUCache(Options{CleanupInterval: time.Hour})
+	defer c.Close()
+	if err := c.SetWithExpiration("key", testValue("old"), time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	if _, ok := c.Get("key"); ok {
+		t.Fatal("expired value was returned")
+	}
+	if err := c.Set("key", testValue("new")); err != nil {
+		t.Fatal(err)
+	}
+	if value, ok := c.Get("key"); !ok || value != testValue("new") {
+		t.Fatalf("refreshed value = %v, found=%v; want new", value, ok)
+	}
 }

@@ -2,6 +2,7 @@ package consistenthash
 
 import (
 	"fmt"
+	"hash/crc32"
 	"sync"
 	"testing"
 	"time"
@@ -25,12 +26,15 @@ func TestConcurrentNodeChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	var wg sync.WaitGroup
+	progress := make(chan struct{})
+	var once sync.Once
 	for worker := 0; worker < 4; worker++ {
 		wg.Add(1)
 		go func(worker int) {
 			defer wg.Done()
 			for i := 0; i < 500; i++ {
 				m.Get(fmt.Sprintf("key-%d-%d", worker, i))
+				once.Do(func() { close(progress) })
 				m.GetStats()
 			}
 		}(worker)
@@ -48,8 +52,45 @@ func TestConcurrentNodeChanges(t *testing.T) {
 			}
 		}
 	}()
+	<-progress
+	closed := make(chan struct{})
+	go func() { m.Close(); close(closed) }()
 	wg.Wait()
+	<-closed
 	if got := m.Get("final"); got == "" {
 		t.Fatal("ring lost all nodes")
+	}
+}
+
+func TestGetHoldsRingReadLockUntilAccounting(t *testing.T) {
+	m := New()
+	defer m.Close()
+	if err := m.Add("node-a"); err != nil {
+		t.Fatal(err)
+	}
+	hashed := make(chan struct{})
+	config := *m.config
+	config.HashFunc = func(data []byte) uint32 { close(hashed); return crc32.ChecksumIEEE(data) }
+	m.config = &config
+	m.countMu.Lock()
+	done := make(chan struct{})
+	go func() { m.Get("key"); close(done) }()
+	<-hashed
+	deadline := time.After(50 * time.Millisecond)
+	for {
+		if m.mu.TryLock() {
+			m.mu.Unlock()
+			m.countMu.Unlock()
+			<-done
+			t.Fatal("ring write lock became available before Get finished accounting")
+		}
+		select {
+		case <-deadline:
+			m.countMu.Unlock()
+			<-done
+			return
+		default:
+			time.Sleep(time.Millisecond)
+		}
 	}
 }
