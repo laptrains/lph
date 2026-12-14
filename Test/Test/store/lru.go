@@ -14,10 +14,10 @@ type lruCache struct {
 	expires         map[string]time.Time          // 过期时间映射
 	maxBytes        int64                         // 最大允许字节数
 	usedBytes       int64                         // 当前使用的字节数
-	onEvicted       func(key string, value Value) //回调函数
-	cleanupInterval time.Duration                 // 清理间隔
-	cleanupTicker   *time.Ticker                  // 清理定时器
-	closeCh         chan struct{}                 // 用于优雅关闭清理协程
+	onEvicted       func(key string, value Value) //回调
+	cleanupInterval time.Duration
+	cleanupTicker   *time.Ticker
+	closeCh         chan struct{} // 用于优雅关闭清理协程
 }
 
 // lruEntry 表示缓存中的一个条目
@@ -71,7 +71,7 @@ func (c *lruCache) Get(key string) (Value, bool) {
 	}
 
 	// 获取值并释放读锁
-	entry := elem.Value.(*lruEntry) //类型断言（严谨的话需要判断断言是否成功）
+	entry := elem.Value.(*lruEntry)
 	value := entry.value
 	c.mu.RUnlock()
 
@@ -88,7 +88,7 @@ func (c *lruCache) Get(key string) (Value, bool) {
 
 // Set 添加或更新缓存项
 func (c *lruCache) Set(key string, value Value) error {
-	return c.SetWithExpiration(key, value, 0) //0表示永不过期
+	return c.SetWithExpiration(key, value, 0)
 }
 
 // SetWithExpiration 添加或更新缓存项，并设置过期时间
@@ -113,9 +113,7 @@ func (c *lruCache) SetWithExpiration(key string, value Value, expiration time.Du
 	// 如果键已存在，更新值
 	if elem, ok := c.items[key]; ok {
 		oldEntry := elem.Value.(*lruEntry)
-		c.usedBytes += int64(value.Len() - oldEntry.value.Len()) //把缓存当前已用字节数，调整为"新旧 value 的字节差"。
-		// 因为 usedBytes 统计的是整个缓存当前占用的总字节数。更新一个已存在的 key 时：key 没变，所以不需要重复计算 len(key)
-		// 。只有 value 变了，所以只需要计算 value 部分的变化量。
+		c.usedBytes += int64(value.Len() - oldEntry.value.Len())
 		oldEntry.value = value
 		c.list.MoveToBack(elem)
 		return nil

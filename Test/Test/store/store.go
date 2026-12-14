@@ -1,25 +1,24 @@
 package store
 
-import (
-	"time"
-)
+import "time"
 
-//store.go：定义 Value、Store 接口和 CacheType、Options，最后写 NewStore 工厂函数
-
+// Value 缓存值接口
 type Value interface {
-	Len() int
+	Len() int // 返回数据大小
 }
 
+// Store 缓存接口
 type Store interface {
 	Get(key string) (Value, bool)
 	Set(key string, value Value) error
-	SetWithExpiration(key string, value Value, t time.Duration) error
+	SetWithExpiration(key string, value Value, expiration time.Duration) error
 	Delete(key string) bool
 	Clear()
 	Len() int
 	Close()
 }
 
+// CacheType 缓存类型
 type CacheType string
 
 const (
@@ -27,6 +26,7 @@ const (
 	LRU2 CacheType = "lru2"
 )
 
+// Options 通用缓存配置选项
 type Options struct {
 	MaxBytes        int64  // 最大的缓存字节数（用于 lru）
 	BucketCount     uint16 // 缓存的桶数量（用于 lru-2）
@@ -47,12 +47,13 @@ func NewOptions() Options {
 	}
 }
 
-func NewStore(opts Options, cacheType CacheType) Store {
+// NewStore 创建缓存存储实例
+func NewStore(cacheType CacheType, opts Options) Store {
 	switch cacheType {
-	case LRU:
-		return newLRUCache(opts)
 	case LRU2:
 		return newLRU2Cache(opts)
+	case LRU:
+		return newLRUCache(opts)
 	default:
 		return newLRUCache(opts)
 	}

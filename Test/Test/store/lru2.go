@@ -9,7 +9,7 @@ import (
 
 type lru2Store struct {
 	locks       []sync.Mutex
-	caches      [][2]*cache //
+	caches      [][2]*cache
 	onEvicted   func(key string, value Value)
 	cleanupTick *time.Ticker
 	mask        int32
@@ -39,7 +39,7 @@ func newLRU2Cache(opts Options) *lru2Store {
 	}
 
 	for i := range s.caches {
-		s.caches[i][0] = Create(opts.CapPerBucket)
+		s.caches[i][0] = Create(opts.CapPerBucket) //一级缓存
 		s.caches[i][1] = Create(opts.Level2Cap)
 	}
 
