@@ -409,7 +409,7 @@ func TestLRU2StoreBasicOperations(t *testing.T) {
 	}
 }
 
-// 测试LRU2Store的LRU替换策略
+// L1 中只写未读的冷数据应被直接淘汰，读命中的数据进入 L2 保护区。
 func TestLRU2StoreLRUEviction(t *testing.T) {
 	var evictedKeys []string
 	onEvicted := func(key string, value Value) {
@@ -427,25 +427,25 @@ func TestLRU2StoreLRUEviction(t *testing.T) {
 	store := newLRU2Cache(opts)
 	defer store.Close()
 
-	// 添加超过一级缓存容量的项
+	// L1 满时，未被读取的 key1 直接淘汰，不应污染 L2。
 	store.Set("key1", testValue("value1"))
 	store.Set("key2", testValue("value2"))
-	store.Set("key3", testValue("value3")) // 应该淘汰key1到二级缓存
-
-	// key1应该在二级缓存中
-	value, found := store.Get("key1")
-	if !found || value != testValue("value1") {
-		t.Errorf("key1 should be in level2 cache, got %v, found: %v", value, found)
+	store.Set("key3", testValue("value3"))
+	if _, found := store.Get("key1"); found {
+		t.Fatal("cold key1 survived L1 eviction")
+	}
+	if len(evictedKeys) != 1 || evictedKeys[0] != "key1" {
+		t.Fatalf("evicted keys = %v; want [key1]", evictedKeys)
 	}
 
-	// 添加更多项，超过二级缓存容量
-	store.Set("key4", testValue("value4")) // 应该淘汰key2到二级缓存
-	store.Set("key5", testValue("value5")) // 应该淘汰key3，key1应该从二级缓存中被淘汰
-
-	// key1应该已被完全淘汰
-	value, found = store.Get("key1")
-	if found {
-		t.Errorf("key1 should be evicted, got %v, found: %v", value, found)
+	// key2 在 L1 被读取后晋升 L2，后续只写的冷数据不应挤走它。
+	if _, found := store.Get("key2"); !found {
+		t.Fatal("key2 was not available for promotion")
+	}
+	store.Set("key4", testValue("value4"))
+	store.Set("key5", testValue("value5"))
+	if value, found := store.Get("key2"); !found || value != testValue("value2") {
+		t.Fatalf("promoted key2 = %v, found %v; want value2", value, found)
 	}
 }
 
@@ -535,6 +535,41 @@ func TestLRU2StoreCleanupLoop(t *testing.T) {
 	if !found {
 		t.Errorf("keeps should still be valid")
 	}
+}
+
+func TestLRU2CloseStopsCleanupLoop(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	s := newLRU2Cache(Options{
+		BucketCount: 1, CapPerBucket: 2, Level2Cap: 2,
+		CleanupInterval: time.Millisecond,
+		OnEvicted:       func(string, Value) { close(started); <-release },
+	})
+	if err := s.SetWithExpiration("expired", testValue("v"), time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		close(release)
+		s.Close()
+		t.Fatal("cleanup callback did not run")
+	}
+	closed := make(chan struct{})
+	go func() { s.Close(); close(closed) }()
+	select {
+	case <-closed:
+		close(release)
+		t.Fatal("Close returned before cleanup goroutine finished")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("Close did not finish after cleanup callback")
+	}
+	s.Close()
 }
 
 // 测试LRU2Store的Clear方法
@@ -683,9 +718,10 @@ func TestLRU2StoreDelete(t *testing.T) {
 // 测试并发操作
 func TestLRU2StoreConcurrent(t *testing.T) {
 	opts := Options{
-		BucketCount:     8,
-		CapPerBucket:    100,
-		Level2Cap:       200,
+		BucketCount: 8,
+		// 本测试只检查并发读写；即使所有 1000 个 key 落入同一桶也不应触发淘汰。
+		CapPerBucket:    1000,
+		Level2Cap:       1000,
 		CleanupInterval: time.Minute,
 		OnEvicted:       nil,
 	}
@@ -743,15 +779,11 @@ func TestLRU2StoreConcurrent(t *testing.T) {
 
 	wg.Wait()
 
-	// 验证大致长度
-	// 每个协程添加了operationsPerGoroutine项，又删除了一半
+	// 每个协程写 100 条并删除其中 50 条；无淘汰时应精确剩下 500 条。
 	expectedItems := goroutines * operationsPerGoroutine / 2
 	actualItems := store.Len()
-
-	// 允许一些误差，因为可能有一些键碰撞或未完成的操作
-	tolerance := expectedItems / 10
-	if actualItems < expectedItems-tolerance || actualItems > expectedItems+tolerance {
-		t.Errorf("Expected approximately %d items, got %d", expectedItems, actualItems)
+	if actualItems != expectedItems {
+		t.Errorf("Expected %d items, got %d", expectedItems, actualItems)
 	}
 }
 
@@ -768,9 +800,12 @@ func TestLRU2StoreHitRatio(t *testing.T) {
 	store := newLRU2Cache(opts)
 	defer store.Close()
 
-	// 添加50个项
+	// 50 个键按确定的哈希结果分到 4 个桶，每桶 L1 最多保留 10 个。
+	bucketCounts := [4]int{}
 	for i := 0; i < 50; i++ {
-		store.Set(fmt.Sprintf("key%d", i), testValue(fmt.Sprintf("value%d", i)))
+		key := fmt.Sprintf("key%d", i)
+		bucketCounts[hashBKRD(key)&3]++
+		store.Set(key, testValue(fmt.Sprintf("value%d", i)))
 	}
 
 	// 统计命中次数
@@ -787,12 +822,15 @@ func TestLRU2StoreHitRatio(t *testing.T) {
 		}
 	}
 
-	// 计算命中率
-	hitRatio := float64(hits) / float64(attempts)
-
-	// 验证命中率大致为0.25-0.35（因为我们添加了50个项但有分桶和LRU淘汰）
-	if hitRatio < 0.25 || hitRatio > 0.35 {
-		t.Errorf("Hit ratio out of expected range: got %.2f", hitRatio)
+	wantHits := 0
+	for _, count := range bucketCounts {
+		if count > 10 {
+			count = 10
+		}
+		wantHits += count
+	}
+	if hits != wantHits || attempts != 100 {
+		t.Errorf("hits/attempts = %d/%d; want %d/100", hits, attempts, wantHits)
 	}
 }
 

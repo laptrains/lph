@@ -12,6 +12,9 @@ type lru2Store struct {
 	caches      [][2]*cache
 	onEvicted   func(key string, value Value)
 	cleanupTick *time.Ticker
+	closeCh     chan struct{}
+	cleanupDone chan struct{}
+	closeOnce   sync.Once
 	mask        int32
 }
 
@@ -35,6 +38,8 @@ func newLRU2Cache(opts Options) *lru2Store {
 		caches:      make([][2]*cache, mask+1),
 		onEvicted:   opts.OnEvicted,
 		cleanupTick: time.NewTicker(opts.CleanupInterval),
+		closeCh:     make(chan struct{}),
+		cleanupDone: make(chan struct{}),
 		mask:        int32(mask),
 	}
 
@@ -43,9 +48,7 @@ func newLRU2Cache(opts Options) *lru2Store {
 		s.caches[i][1] = Create(opts.Level2Cap)
 	}
 
-	if opts.CleanupInterval > 0 {
-		go s.cleanupLoop()
-	}
+	go s.cleanupLoop()
 
 	return s
 }
@@ -177,9 +180,11 @@ func (s *lru2Store) Len() int {
 
 // Close 关闭缓存相关资源
 func (s *lru2Store) Close() {
-	if s.cleanupTick != nil {
+	s.closeOnce.Do(func() {
 		s.cleanupTick.Stop()
-	}
+		close(s.closeCh)
+	})
+	<-s.cleanupDone
 }
 
 // 内部时钟，减少 time.Now() 调用造成的 GC 压力
@@ -364,7 +369,13 @@ func (s *lru2Store) delete(key string, idx int32) bool {
 }
 
 func (s *lru2Store) cleanupLoop() {
-	for range s.cleanupTick.C {
+	defer close(s.cleanupDone)
+	for {
+		select {
+		case <-s.closeCh:
+			return
+		case <-s.cleanupTick.C:
+		}
 		currentTime := Now()
 
 		for i := range s.caches {

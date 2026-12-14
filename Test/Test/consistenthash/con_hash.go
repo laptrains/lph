@@ -27,6 +27,9 @@ type Map struct {
 	nodeCounts map[string]int64
 	// 总请求数
 	totalRequests int64
+	balancerStop  chan struct{}
+	balancerDone  chan struct{}
+	closeOnce     sync.Once
 }
 
 // New 创建一致性哈希实例
@@ -36,6 +39,8 @@ func New(opts ...Option) *Map {
 		hashMap:      make(map[int]string),
 		nodeReplicas: make(map[string]int),
 		nodeCounts:   make(map[string]int64),
+		balancerStop: make(chan struct{}),
+		balancerDone: make(chan struct{}),
 	}
 
 	for _, opt := range opts {
@@ -141,12 +146,11 @@ func (m *Map) Get(key string) string {
 	}
 
 	node := m.hashMap[m.keys[idx]]
-	m.mu.RUnlock()
-
 	m.countMu.Lock()
 	m.nodeCounts[node]++
 	m.countMu.Unlock()
 	atomic.AddInt64(&m.totalRequests, 1)
+	m.mu.RUnlock()
 
 	return node
 }
@@ -288,11 +292,23 @@ func (m *Map) GetStats() map[string]float64 {
 // 将checkAndRebalance移到单独的goroutine中
 func (m *Map) startBalancer() {
 	go func() {
+		defer close(m.balancerDone)
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 
-		for range ticker.C {
-			m.checkAndRebalance()
+		for {
+			select {
+			case <-m.balancerStop:
+				return
+			case <-ticker.C:
+				m.checkAndRebalance()
+			}
 		}
 	}()
+}
+
+// Close 停止后台再平衡；重复调用安全。
+func (m *Map) Close() {
+	m.closeOnce.Do(func() { close(m.balancerStop) })
+	<-m.balancerDone
 }

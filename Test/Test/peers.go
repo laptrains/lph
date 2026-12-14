@@ -85,6 +85,7 @@ func NewClientPicker(addr string, opts ...PickerOption) (*ClientPicker, error) {
 	})
 	if err != nil {
 		cancel()
+		picker.consHash.Close()
 		return nil, fmt.Errorf("failed to create etcd client: %v", err)
 	}
 	picker.etcdCli = cli
@@ -92,6 +93,7 @@ func NewClientPicker(addr string, opts ...PickerOption) (*ClientPicker, error) {
 	// 启动服务发现
 	if err := picker.startServiceDiscovery(); err != nil {
 		cancel()
+		picker.consHash.Close()
 		cli.Close()
 		return nil, err
 	}
@@ -213,6 +215,7 @@ func (p *ClientPicker) PickPeer(key string) (Peer, bool, bool) {
 // Close 关闭所有资源
 func (p *ClientPicker) Close() error {
 	p.cancel()
+	p.consHash.Close()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
