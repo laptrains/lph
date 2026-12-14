@@ -14,9 +14,12 @@ import (
 	"github.com/youngyangyang04/KamaCache-Go/registry"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 // Server 定义缓存服务器
@@ -160,6 +163,9 @@ func (s *Server) Get(ctx context.Context, req *pb.Request) (*pb.ResponseForGet, 
 	if group == nil {
 		return nil, fmt.Errorf("group %s not found", req.Group)
 	}
+	if err := checkForwardedOwner(ctx, group, req.Key); err != nil {
+		return nil, err
+	}
 
 	view, err := group.Get(ctx, req.Key)
 	if err != nil {
@@ -175,11 +181,8 @@ func (s *Server) Set(ctx context.Context, req *pb.Request) (*pb.ResponseForGet, 
 	if group == nil {
 		return nil, fmt.Errorf("group %s not found", req.Group)
 	}
-
-	// 从 context 中获取标记，如果没有则创建新的 context
-	fromPeer := ctx.Value("from_peer")
-	if fromPeer == nil {
-		ctx = context.WithValue(ctx, "from_peer", true)
+	if err := checkForwardedOwner(ctx, group, req.Key); err != nil {
+		return nil, err
 	}
 
 	if err := group.Set(ctx, req.Key, req.Value); err != nil {
@@ -195,9 +198,28 @@ func (s *Server) Delete(ctx context.Context, req *pb.Request) (*pb.ResponseForDe
 	if group == nil {
 		return nil, fmt.Errorf("group %s not found", req.Group)
 	}
+	if err := checkForwardedOwner(ctx, group, req.Key); err != nil {
+		return nil, err
+	}
 
 	err := group.Delete(ctx, req.Key)
 	return &pb.ResponseForDelete{Value: err == nil}, err
+}
+
+// 转发请求到达非负责节点时直接失败，避免节点视图不一致造成循环转发。
+func checkForwardedOwner(ctx context.Context, group *Group, key string) error {
+	md, ok := metadata.FromIncomingContext(ctx)
+	if !ok || len(md.Get("x-kama-forwarded")) == 0 {
+		return nil
+	}
+	_, remote, err := group.ownerFor(key)
+	if err != nil {
+		return status.Error(codes.Unavailable, err.Error())
+	}
+	if remote {
+		return status.Error(codes.FailedPrecondition, "owner changed while forwarding request")
+	}
+	return nil
 }
 
 // loadTLSCredentials 加载TLS证书
