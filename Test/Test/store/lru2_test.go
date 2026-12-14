@@ -537,6 +537,41 @@ func TestLRU2StoreCleanupLoop(t *testing.T) {
 	}
 }
 
+func TestLRU2CloseStopsCleanupLoop(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	s := newLRU2Cache(Options{
+		BucketCount: 1, CapPerBucket: 2, Level2Cap: 2,
+		CleanupInterval: time.Millisecond,
+		OnEvicted:       func(string, Value) { close(started); <-release },
+	})
+	if err := s.SetWithExpiration("expired", testValue("v"), time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		close(release)
+		s.Close()
+		t.Fatal("cleanup callback did not run")
+	}
+	closed := make(chan struct{})
+	go func() { s.Close(); close(closed) }()
+	select {
+	case <-closed:
+		close(release)
+		t.Fatal("Close returned before cleanup goroutine finished")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("Close did not finish after cleanup callback")
+	}
+	s.Close()
+}
+
 // 测试LRU2Store的Clear方法
 func TestLRU2StoreClear(t *testing.T) {
 	opts := Options{
