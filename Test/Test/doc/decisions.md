@@ -50,6 +50,6 @@
 - **背景与问题**：独立 review 指出外层 `Cache` 在并发 `Add` 与 `Close` 时可能提前关闭底层 `Store`，`Get` 在等待锁后也可能访问空 `Store`；普通 LRU 的 `Close` 不等待清理结束。哈希环 `Get` 在释放读锁后才更新节点计数，可能把已移除节点写回统计表。
 - **证据与根因**：新增 `TestCacheCloseWaitsForInFlightAdd`、`TestLRUCloseWaitsForCleanup` 和 `TestGetHoldsRingReadLockUntilAccounting`，均在补修前失败；补修后通过。
 - **方案与取舍**：缓存操作在访问 `Store` 期间持有外层锁，并在锁内复核关闭状态；`Close` 先阻止新操作，等待在途操作退出后再关闭旧 `Store`。LRU 关闭等待清理 goroutine 退出。哈希环保持 `mu → countMu` 顺序，选节点与计数更新位于同一读锁区间。淘汰回调在内部锁下同步执行，明确规定不可重入同一缓存的 API（含 `Close`）。
-- **验证**：本地 `go test ./... -count=5` 通过；[补修后的 Linux CI](https://github.com/laptrains/lph/actions/runs/49320596884) 的普通单测和 `go test -race ./...` 均通过。
+- **验证**：本地 `go test ./... -count=5` 通过；[补修后的 Linux CI](https://github.com/laptrains/lph/actions/runs/49320596884) 的普通单测和 `go test -race ./...` 均通过。复核后将 LRU 关闭测试改为先写入未过期值、再在锁内设为过期，避免设值阶段阻塞；新增带屏障的节点查询与关闭重叠测试。两项测试各重复运行 100 次通过。
 - **后续风险**：回调不可重入是当前接口约束；真实 etcd 节点发现和跨进程关闭仍需要单独集成测试。
 - **关联**：`a09ee73`、`cache_concurrency_test.go`、`store/lru_concurrency_test.go`、`consistenthash/concurrency_test.go`。

@@ -20,9 +20,12 @@ func TestLRUCloseWaitsForCleanup(t *testing.T) {
 		CleanupInterval: time.Millisecond,
 		OnEvicted:       func(string, Value) { close(started); <-release },
 	})
-	if err := c.SetWithExpiration("expired", testValue("v"), time.Millisecond); err != nil {
+	if err := c.Set("expired", testValue("v")); err != nil {
 		t.Fatal(err)
 	}
+	c.mu.Lock()
+	c.expires["expired"] = time.Now().Add(-time.Second)
+	c.mu.Unlock()
 	select {
 	case <-started:
 	case <-time.After(time.Second):

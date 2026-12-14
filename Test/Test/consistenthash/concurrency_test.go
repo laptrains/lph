@@ -26,15 +26,12 @@ func TestConcurrentNodeChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	var wg sync.WaitGroup
-	progress := make(chan struct{})
-	var once sync.Once
 	for worker := 0; worker < 4; worker++ {
 		wg.Add(1)
 		go func(worker int) {
 			defer wg.Done()
 			for i := 0; i < 500; i++ {
 				m.Get(fmt.Sprintf("key-%d-%d", worker, i))
-				once.Do(func() { close(progress) })
 				m.GetStats()
 			}
 		}(worker)
@@ -52,13 +49,40 @@ func TestConcurrentNodeChanges(t *testing.T) {
 			}
 		}
 	}()
-	<-progress
-	closed := make(chan struct{})
-	go func() { m.Close(); close(closed) }()
 	wg.Wait()
-	<-closed
 	if got := m.Get("final"); got == "" {
 		t.Fatal("ring lost all nodes")
+	}
+}
+
+func TestCloseDuringNodeLookup(t *testing.T) {
+	m := New()
+	if err := m.Add("node-a", "node-b"); err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	config := *m.config
+	config.HashFunc = func(data []byte) uint32 {
+		close(started)
+		<-release
+		return crc32.ChecksumIEEE(data)
+	}
+	m.config = &config
+	lookupDone := make(chan string, 1)
+	go func() { lookupDone <- m.Get("key") }()
+	<-started // Get is inside the ring read-lock section.
+	closed := make(chan struct{})
+	go func() { m.Close(); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		close(release)
+		t.Fatal("Close did not finish while a lookup was in flight")
+	}
+	close(release)
+	if node := <-lookupDone; node == "" {
+		t.Fatal("in-flight lookup lost its node")
 	}
 }
 
