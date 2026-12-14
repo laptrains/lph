@@ -41,6 +41,6 @@
 - **背景与问题**：`store` 中两个测试失败；LRU 的 `GetWithExpiration` 在读锁下调整链表，重复 `Close` 会 panic；LRU-2 与一致性哈希的后台循环没有完整退出路径。
 - **证据与根因**：`TestLRU2StoreLRUEviction` 期待未读的 L1 项被挤出时自动进入 L2，与代码和抗扫描污染设计冲突；`TestLRU2StoreHitRatio` 使用任意的 25%～35% 区间，未按四桶、每桶十条计算。新增测试先复现重复关闭、读锁内写、清理中的关闭提前返回及后台循环缺少关闭接口。
 - **方案与取舍**：保持“L1 读取命中才晋升 L2”，改用确定的淘汰与每桶容量断言。LRU 读命中统一用写锁更新顺序，过期项同步删除；读路径的并行度会降低，但不会在读锁内写链表。关闭后台循环时发出停止信号并等待退出；一致性哈希环由 `ClientPicker` 负责关闭。
-- **验证**：`go test ./... -count=1` 本地通过；新增并发读写、节点增删和关闭回归测试。Linux CI 同时运行全量单测与 `go test -race ./...`，其结果需在工作流实际运行后确认。
+- **验证**：`go test ./... -count=1` 本地通过；新增并发读写、节点增删和关闭回归测试。首次 Linux CI 的普通单测通过，race 步骤暴露了 `TestLRU2StoreConcurrent` 的容量假设：测试写入 1000 条，但 8 桶各只能在 L1 留 100 条，读前可能正常淘汰。将此并发测试的每桶容量设为 1000，单独的淘汰测试继续覆盖容量行为；本地重复运行该测试 20 次及全量测试通过。最终 race 结果以更新后的 CI 运行记录为准。
 - **后续风险**：当前 Windows MinGW 编译器不支持 race 检测所需的 64 位模式，本机无法直接运行；LRU-2 的容量仍按条数而非字节计算。淘汰回调在缓存内部锁下运行，回调中不应同步调用同一缓存的 `Close`。
 - **关联**：`fix/store-basics-and-races`、`store/lru_concurrency_test.go`、`consistenthash/concurrency_test.go`、`.github/workflows/cache-tests.yml`。

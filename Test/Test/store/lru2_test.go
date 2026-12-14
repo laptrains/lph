@@ -718,9 +718,10 @@ func TestLRU2StoreDelete(t *testing.T) {
 // 测试并发操作
 func TestLRU2StoreConcurrent(t *testing.T) {
 	opts := Options{
-		BucketCount:     8,
-		CapPerBucket:    100,
-		Level2Cap:       200,
+		BucketCount: 8,
+		// 本测试只检查并发读写；即使所有 1000 个 key 落入同一桶也不应触发淘汰。
+		CapPerBucket:    1000,
+		Level2Cap:       1000,
 		CleanupInterval: time.Minute,
 		OnEvicted:       nil,
 	}
@@ -778,15 +779,11 @@ func TestLRU2StoreConcurrent(t *testing.T) {
 
 	wg.Wait()
 
-	// 验证大致长度
-	// 每个协程添加了operationsPerGoroutine项，又删除了一半
+	// 每个协程写 100 条并删除其中 50 条；无淘汰时应精确剩下 500 条。
 	expectedItems := goroutines * operationsPerGoroutine / 2
 	actualItems := store.Len()
-
-	// 允许一些误差，因为可能有一些键碰撞或未完成的操作
-	tolerance := expectedItems / 10
-	if actualItems < expectedItems-tolerance || actualItems > expectedItems+tolerance {
-		t.Errorf("Expected approximately %d items, got %d", expectedItems, actualItems)
+	if actualItems != expectedItems {
+		t.Errorf("Expected %d items, got %d", expectedItems, actualItems)
 	}
 }
 
