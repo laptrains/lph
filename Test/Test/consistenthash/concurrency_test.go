@@ -8,6 +8,8 @@ import (
 	"time"
 )
 
+// TestMapCloseStopsBalancer 验证 Map.Close 是幂等的（连续调用两次不 panic/不阻塞），
+// 并且会停止后台的 rebalance balancer goroutine（balancerDone 被关闭）。
 func TestMapCloseStopsBalancer(t *testing.T) {
 	m := New()
 	m.Close()
@@ -19,6 +21,9 @@ func TestMapCloseStopsBalancer(t *testing.T) {
 	}
 }
 
+// TestConcurrentNodeChanges 验证哈希环在并发场景下是线程安全的：
+// 多个 goroutine 同时执行 Get/GetStats 读操作，另一个 goroutine 反复 Add/Remove 节点，
+// 整个过程中不能出现数据竞争，且结束后哈希环仍保有可用节点。
 func TestConcurrentNodeChanges(t *testing.T) {
 	m := New()
 	defer m.Close()
@@ -55,6 +60,9 @@ func TestConcurrentNodeChanges(t *testing.T) {
 	}
 }
 
+// TestCloseDuringNodeLookup 验证在 Get 持有环读锁、正处于查询过程中时调用 Close，
+// 不会与该读锁产生死锁或长时间阻塞（Close 必须能在超时前完成），
+// 同时保证这次在途查询仍能正确返回命中的节点。
 func TestCloseDuringNodeLookup(t *testing.T) {
 	m := New()
 	if err := m.Add("node-a", "node-b"); err != nil {
@@ -86,6 +94,9 @@ func TestCloseDuringNodeLookup(t *testing.T) {
 	}
 }
 
+// TestGetHoldsRingReadLockUntilAccounting 验证 Get 会持有哈希环读锁直到完成请求计数统计，
+// 防止 rebalance 加写锁时在 Get 还没更新完 nodeCounts 的中间状态下介入，
+// 即环写锁不能在 Get 完成计数前就可用。
 func TestGetHoldsRingReadLockUntilAccounting(t *testing.T) {
 	m := New()
 	defer m.Close()

@@ -10,6 +10,9 @@ import (
 	"github.com/youngyangyang04/KamaCache-Go/store"
 )
 
+// TestCacheCloseWaitsForInFlightAdd 验证 Close 会等待正在进行的 Add 完成后才返回，
+// 而不是在 Add 仍在使用底层 store（卡在淘汰回调里）时提前关闭，
+// 覆盖“关闭过程中 Add 与 store 并发使用”的竞态场景。
 func TestCacheCloseWaitsForInFlightAdd(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
@@ -48,6 +51,9 @@ func TestCacheCloseWaitsForInFlightAdd(t *testing.T) {
 	}
 }
 
+// TestCacheConcurrentOperationsAndClose 验证 Add/Get/AddWithExpiration/Delete/Len/Stats
+// 等缓存操作在多个 goroutine 下与 Close 并发执行时是线程安全的，
+// 且缓存关闭后不再返回任何值（关闭状态确实生效）。
 func TestCacheConcurrentOperationsAndClose(t *testing.T) {
 	cache := NewCache(DefaultCacheOptions())
 	ctx := context.Background()

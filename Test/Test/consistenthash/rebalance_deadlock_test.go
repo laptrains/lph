@@ -15,6 +15,9 @@ import (
 	"time"
 )
 
+// TestRebalanceDoesNotDeadlock 回归测试：构造必然触发 rebalance 的倾斜负载，
+// 验证 checkAndRebalance 不会因“持锁后调用会再次加锁的 Remove”而自死锁（500ms 内应返回），
+// 并且返回后锁确实被释放（能再加新节点），避免“没死锁但锁泄漏”的假通过。
 func TestRebalanceDoesNotDeadlock(t *testing.T) {
 	m := New()
 	if err := m.Add("node-a", "node-b"); err != nil {
