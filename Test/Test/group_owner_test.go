@@ -212,3 +212,32 @@ func TestNewPickerHashIncludesSelf(t *testing.T) {
 		t.Fatalf("PickPeer = ok=%v self=%v; want true,true", ok, self)
 	}
 }
+
+// TestNormalizeHashConfig 验证 WithHashConfig 的归一化逻辑：
+// 会复制配置、补齐缺失的默认值并修正非法虚拟节点区间，避免空 HashFunc/零虚拟节点导致异常。
+func TestNormalizeHashConfig(t *testing.T) {
+	if got := normalizeHashConfig(nil); got != nil {
+		t.Fatalf("normalizeHashConfig(nil) = %+v; want nil", got)
+	}
+
+	orig := &consistenthash.Config{}
+	got := normalizeHashConfig(orig)
+	if got == nil || got == orig {
+		t.Fatal("normalizeHashConfig should return a copy")
+	}
+	def := consistenthash.DefaultConfig
+	if got.HashFunc == nil || got.DefaultReplicas != def.DefaultReplicas ||
+		got.MinReplicas != def.MinReplicas || got.MaxReplicas != def.MaxReplicas {
+		t.Fatalf("defaults not filled: %+v", *got)
+	}
+	orig.DefaultReplicas = 999
+	if got.DefaultReplicas == 999 {
+		t.Fatal("normalized config aliases input")
+	}
+
+	bad := &consistenthash.Config{DefaultReplicas: 8, MinReplicas: 20, MaxReplicas: 10}
+	fixed := normalizeHashConfig(bad)
+	if fixed == nil || fixed.MinReplicas != 20 || fixed.MaxReplicas != 20 {
+		t.Fatalf("min/max not normalized: %+v", fixed)
+	}
+}

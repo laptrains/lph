@@ -3,6 +3,7 @@ package store
 import (
 	"container/list"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -14,23 +15,26 @@ type lruEntry struct {
 	value Value
 }
 
-// lruShard 是 LRU 缓存的一个分片，拥有独立的锁、链表、索引和容量。
+// lruShard 是 LRU 缓存的一个分片，拥有独立的锁、链表与索引。
 type lruShard struct {
 	mu        sync.RWMutex
 	list      *list.List
 	items     map[string]*list.Element
 	expires   map[string]time.Time
-	maxBytes  int64
 	usedBytes int64
 	onEvicted func(key string, value Value)
+	cache     *lruCache
 }
 
 // lruCache 是按 key 分片的 LRU 缓存，用多个分片锁替代单一全局锁以提高并发读性能。
+// 容量由全局 usedBytes 统一计量，避免单个大对象因分片容量过小被误淘汰。
 type lruCache struct {
 	mu              sync.RWMutex // 仅保护 maxBytes 配置
 	shards          []*lruShard
 	mask            uint32
 	maxBytes        int64
+	usedBytes       atomic.Int64
+	evictSchedMu    sync.Mutex // 串行化跨分片容量淘汰，避免并发重复淘汰
 	cleanupInterval time.Duration
 	cleanupTicker   *time.Ticker
 	closeCh         chan struct{}
@@ -39,18 +43,11 @@ type lruCache struct {
 }
 
 func lruShardCount(maxBytes int64) int {
-	// 小容量缓存保持单分片，避免每个分片容量过小导致过早淘汰。
-	if maxBytes > 0 && maxBytes < 1<<20 {
+	// 未设置容量上限或小容量缓存保持单分片，兼容小容量行为。
+	if maxBytes < 1<<20 {
 		return 1
 	}
 	return lruShardCountMax
-}
-
-func splitMaxBytes(maxBytes int64, n int) (base, rem int64) {
-	if maxBytes <= 0 || n <= 0 {
-		return 0, 0
-	}
-	return maxBytes / int64(n), maxBytes % int64(n)
 }
 
 // newLRUCache 创建一个新的 LRU 缓存实例
@@ -68,8 +65,8 @@ func newLRUCache(opts Options) *lruCache {
 		cb := opts.OnEvicted
 		notify = func(key string, value Value) {
 			evictMu.Lock()
+			defer evictMu.Unlock()
 			cb(key, value)
-			evictMu.Unlock()
 		}
 	}
 	c := &lruCache{
@@ -80,18 +77,13 @@ func newLRUCache(opts Options) *lruCache {
 		closeCh:         make(chan struct{}),
 		cleanupDone:     make(chan struct{}),
 	}
-	base, rem := splitMaxBytes(opts.MaxBytes, n)
 	for i := range c.shards {
-		shardMax := base
-		if int64(i) < rem {
-			shardMax++
-		}
 		c.shards[i] = &lruShard{
 			list:      list.New(),
 			items:     make(map[string]*list.Element),
 			expires:   make(map[string]time.Time),
-			maxBytes:  shardMax,
 			onEvicted: notify,
+			cache:     c,
 		}
 	}
 
@@ -104,6 +96,12 @@ func newLRUCache(opts Options) *lruCache {
 
 func (c *lruCache) shardFor(key string) *lruShard {
 	return c.shards[uint32(hashBKRD(key))&c.mask]
+}
+
+func (c *lruCache) maxBytesValue() int64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.maxBytes
 }
 
 // Get 获取缓存项，如果存在且未过期则返回
@@ -141,7 +139,9 @@ func (c *lruCache) SetWithExpiration(key string, value Value, expiration time.Du
 		c.Delete(key)
 		return nil
 	}
-	c.shardFor(key).setWithExpiration(key, value, expiration)
+	shard := c.shardFor(key)
+	shard.setWithExpiration(key, value, expiration)
+	c.evictIfNeeded(shard)
 	return nil
 }
 
@@ -158,7 +158,9 @@ func (s *lruShard) setWithExpiration(key string, value Value, expiration time.Du
 	// 如果键已存在，更新值
 	if elem, ok := s.items[key]; ok {
 		oldEntry := elem.Value.(*lruEntry)
-		s.usedBytes += int64(value.Len() - oldEntry.value.Len())
+		delta := int64(value.Len() - oldEntry.value.Len())
+		s.usedBytes += delta
+		s.cache.usedBytes.Add(delta)
 		oldEntry.value = value
 		s.list.MoveToBack(elem)
 		return
@@ -168,10 +170,9 @@ func (s *lruShard) setWithExpiration(key string, value Value, expiration time.Du
 	entry := &lruEntry{key: key, value: value}
 	elem := s.list.PushBack(entry)
 	s.items[key] = elem
-	s.usedBytes += int64(len(key) + value.Len())
-
-	// 按容量淘汰旧项；过期项由清理协程和 Get 惰性处理，避免每次 Set 全量扫描 expires
-	s.evictBySize()
+	size := int64(len(key) + value.Len())
+	s.usedBytes += size
+	s.cache.usedBytes.Add(size)
 }
 
 // Delete 从缓存中删除指定键的项
@@ -204,7 +205,9 @@ func (c *lruCache) Clear() {
 		shard.list.Init()
 		shard.items = make(map[string]*list.Element)
 		shard.expires = make(map[string]time.Time)
+		size := shard.usedBytes
 		shard.usedBytes = 0
+		c.usedBytes.Add(-size)
 		shard.mu.Unlock()
 	}
 }
@@ -226,7 +229,9 @@ func (s *lruShard) removeElement(elem *list.Element) {
 	s.list.Remove(elem)
 	delete(s.items, entry.key)
 	delete(s.expires, entry.key)
-	s.usedBytes -= int64(len(entry.key) + entry.value.Len())
+	size := int64(len(entry.key) + entry.value.Len())
+	s.usedBytes -= size
+	s.cache.usedBytes.Add(-size)
 
 	if s.onEvicted != nil {
 		s.onEvicted(entry.key, entry.value)
@@ -244,12 +249,45 @@ func (s *lruShard) evictExpired(now time.Time) {
 	}
 }
 
-// evictBySize 按内存限制清理最久未使用的项，调用此方法前必须持有分片锁
-func (s *lruShard) evictBySize() {
-	for s.maxBytes > 0 && s.usedBytes > s.maxBytes && s.list.Len() > 0 {
-		elem := s.list.Front() // 获取最久未使用的项（链表头部）
-		if elem != nil {
-			s.removeElement(elem)
+// evictIfNeeded 在全局已用字节超过 maxBytes 时逐个淘汰最久未使用的项。
+// 优先从触发写入的分片淘汰，必要时再遍历其他分片；一次只持有一个分片锁。
+func (c *lruCache) evictIfNeeded(hint *lruShard) {
+	if c.maxBytesValue() <= 0 || c.usedBytes.Load() <= c.maxBytesValue() {
+		return
+	}
+	c.evictSchedMu.Lock()
+	defer c.evictSchedMu.Unlock()
+	for {
+		maxBytes := c.maxBytesValue()
+		if maxBytes <= 0 || c.usedBytes.Load() <= maxBytes {
+			return
+		}
+		evicted := false
+		if hint != nil {
+			hint.mu.Lock()
+			if elem := hint.list.Front(); elem != nil {
+				hint.removeElement(elem)
+				evicted = true
+			}
+			hint.mu.Unlock()
+		}
+		if evicted {
+			continue
+		}
+		for _, shard := range c.shards {
+			shard.mu.Lock()
+			elem := shard.list.Front()
+			if elem != nil {
+				shard.removeElement(elem)
+				evicted = true
+			}
+			shard.mu.Unlock()
+			if evicted {
+				break
+			}
+		}
+		if !evicted {
+			return
 		}
 	}
 }
@@ -264,7 +302,6 @@ func (c *lruCache) cleanupLoop() {
 			for _, shard := range c.shards {
 				shard.mu.Lock()
 				shard.evictExpired(now)
-				shard.evictBySize()
 				shard.mu.Unlock()
 			}
 		case <-c.closeCh:
@@ -348,20 +385,12 @@ func (c *lruCache) UpdateExpiration(key string, expiration time.Duration) bool {
 
 // UsedBytes 返回当前使用的字节数
 func (c *lruCache) UsedBytes() int64 {
-	var total int64
-	for _, shard := range c.shards {
-		shard.mu.RLock()
-		total += shard.usedBytes
-		shard.mu.RUnlock()
-	}
-	return total
+	return c.usedBytes.Load()
 }
 
 // MaxBytes 返回最大允许字节数
 func (c *lruCache) MaxBytes() int64 {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.maxBytes
+	return c.maxBytesValue()
 }
 
 // SetMaxBytes 设置最大允许字节数并触发淘汰
@@ -369,18 +398,5 @@ func (c *lruCache) SetMaxBytes(maxBytes int64) {
 	c.mu.Lock()
 	c.maxBytes = maxBytes
 	c.mu.Unlock()
-
-	base, rem := splitMaxBytes(maxBytes, len(c.shards))
-	for i, shard := range c.shards {
-		shardMax := base
-		if int64(i) < rem {
-			shardMax++
-		}
-		shard.mu.Lock()
-		shard.maxBytes = shardMax
-		if maxBytes > 0 {
-			shard.evictBySize()
-		}
-		shard.mu.Unlock()
-	}
+	c.evictIfNeeded(nil)
 }

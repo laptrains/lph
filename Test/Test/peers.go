@@ -53,10 +53,35 @@ func WithServiceName(name string) PickerOption {
 	}
 }
 
+// normalizeHashConfig 复制并补全一致性哈希配置，避免空 HashFunc 或零虚拟节点导致异常。
+func normalizeHashConfig(cfg *consistenthash.Config) *consistenthash.Config {
+	if cfg == nil {
+		return nil
+	}
+	out := *cfg
+	def := consistenthash.DefaultConfig
+	if out.HashFunc == nil {
+		out.HashFunc = def.HashFunc
+	}
+	if out.DefaultReplicas <= 0 {
+		out.DefaultReplicas = def.DefaultReplicas
+	}
+	if out.MinReplicas <= 0 {
+		out.MinReplicas = def.MinReplicas
+	}
+	if out.MaxReplicas <= 0 {
+		out.MaxReplicas = def.MaxReplicas
+	}
+	if out.MinReplicas > out.MaxReplicas {
+		out.MaxReplicas = out.MinReplicas
+	}
+	return &out
+}
+
 // WithHashConfig 设置一致性哈希环配置（如虚拟节点数或负载均衡阈值）。
 func WithHashConfig(cfg *consistenthash.Config) PickerOption {
 	return func(p *ClientPicker) {
-		p.hashConfig = cfg
+		p.hashConfig = normalizeHashConfig(cfg)
 	}
 }
 

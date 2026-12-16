@@ -69,7 +69,7 @@
 - **证据与根因**：
   1. `ClientPicker` 的 `fetchAllServices` 与 `handleWatchEvents` 都跳过 `selfAddr`，构造时也未把自身加入 `consHash`，导致 `PickPeer` 永远返回其他节点；转发到对端后，对端的 `checkForwardedOwner` 同样认为自己不是 owner，返回 `FailedPrecondition`。
   2. 修复自身入环后仍有错误：`consistenthash.Map` 的后台 balancer 每秒基于本节点观测到的请求分布独立调整虚拟节点数（`LoadBalanceThreshold=0.25`），各节点环因此漂移，对同一 key 的 owner 判断不一致。联调中 1s 内 10911 次请求出现 365 次该类错误。
-- **方案与取舍**：`NewClientPicker` 通过 `newPickerHash` 将自身地址加入环，并新增 `WithHashConfig` 选项以传入自定义环配置；新增单测 `TestNewPickerHashIncludesSelf`。多节点验证通过 `WithHashConfig` 固定虚拟节点数并关闭动态 rebalance，保证各节点环一致。生产默认配置暂未改动，动态 rebalance 的跨节点一致性留待后续设计决策。
+- **方案与取舍**：`NewClientPicker` 通过 `newPickerHash` 将自身地址加入环，并新增 `WithHashConfig` 选项（对传入配置做复制、默认值补全与区间校验）；新增单测 `TestNewPickerHashIncludesSelf`、`TestNormalizeHashConfig`。多节点验证通过 `WithHashConfig` 固定虚拟节点数并关闭动态 rebalance，保证各节点环一致。生产默认配置暂未改动，动态 rebalance 的跨节点一致性留待后续设计决策。
 - **验证**：`go test ./... -count=1` 通过。3 节点、500k key × 1KB、本机 16 核同时运行客户端与 3 个服务端：混合 80/20 uniform 16 并发 QPS 14,615、P50 1.02ms、P99 3.08ms、0 错误、写后读 50k 0 mismatch、跨节点一致性 5000/5000；只读 uniform 64 并发 QPS 22,352、P50 2.35ms、P99 10.28ms、0 错误、一致性 5000/5000。
 - **后续风险**：动态 rebalance 在分布式多节点下会造成 owner 漂移，需要决定移除本地自适应 rebalance、改为全局同步/版本化环，还是默认固定环。`Server.Start` 中传给 `registry.Register` 的 `stopCh` 是局部变量，与 `Server.Stop` 关闭的 `s.stopCh` 不是同一个 channel，节点停止后 etcd 注册依赖租约约 10s 过期。3 节点验证为同机多进程部署，未覆盖真实跨机网络、节点上下线及故障切换。
 - **关联**：`peers.go`、`group_owner_test.go`。
@@ -79,19 +79,19 @@
 - **背景与问题**：LRU 的 `Get` 使用全局写锁，单机并发读无法随并发扩展（16 并发约 85 万 QPS，64 并发 P99 约 928µs）；`lruCache.SetWithExpiration` 每次写入都会全量扫描 `expires` 表；`Group.Get` 命中缓存也要获取 key 锁；`Group.keyLock` 每次调用都会分配哈希对象和字节切片。
 - **证据与根因**：`lruCache.mu` 本身已是 `sync.RWMutex`，但 `Get` 命中需要 `MoveToBack`、过期需要删除节点，属于写操作，不能直接降级为 `RLock`；并发瓶颈来自所有 key 共用一把锁。`evict()` 在每次 Set 时遍历整个 `expires` map，设置过期时间的缓存写入复杂度为 O(n)。`keyLock` 中的 `fnv.New32a()` 与 `[]byte(key)` 产生每次操作的分配。
 - **方案与取舍**：
-  1. `store/lru.go` 改为按 key 分片（16 片，`MaxBytes < 1MB` 或未设置时保持单分片以兼容小容量行为），每片独立 `RWMutex`、链表、map、expires 与容量；Get 仍持分片写锁以保持精确 LRU 语义。容量按分片拆分；`OnEvicted` 可能在多个分片锁下并发调用。
+  1. `store/lru.go` 改为按 key 分片（16 片，`MaxBytes <= 0` 或 `< 1MB` 时保持单分片），每片独立 `RWMutex`、链表、map、expires；Get 仍持分片写锁以保持精确 LRU 语义。容量由全局 `usedBytes` 原子计数统一计量，超出 `MaxBytes` 时优先从触发写入的分片淘汰、必要时遍历其他分片逐个淘汰，避免单个大对象因分片容量过小被误淘汰。
   2. 将 `evict` 拆为 `evictExpired`（仅清理协程执行）和 `evictBySize`（Set/SetMaxBytes 执行），避免每次 Set 扫描全部过期项；过期项由清理协程与 Get 惰性处理。
   3. `Group.Get` 命中走不加 `keyLock` 的快路径，未命中时再加锁并 double-check；`Group.keyLock` 改为内联 FNV-1a 32 位哈希，去掉分配。
-  4. 更新 `TestLRUCloseWaitsForCleanup`、`TestLRUGetWithExpirationUsesExclusiveLock` 以访问分片锁，新增 `TestLRUShardedConcurrentOperations`。
+  4. 更新 `TestLRUCloseWaitsForCleanup`、`TestLRUGetWithExpirationUsesExclusiveLock` 以访问分片锁，新增 `TestLRUShardedConcurrentOperations`、`TestLRULargeEntryNotEvictedByShardCap`。
 - **验证**：`go test ./... -count=1` 全部通过。1M key × 1KB 本机压测：LRU 只读 16 并发 QPS 从 85.4 万提升到 347 万（P99 从 321.6µs 降到 58.0µs），混合 80/20 从 77.1 万提升到 289 万（P99 341.2µs→58.4µs），并发梯度 c=1/4/16/64 为 52 万/250 万/347 万/495 万（优化前为 87.5 万/90.6 万/85.4 万/78.5 万）；采样校验 0 corrupt、写后读 10 万 0 mismatch、命中率 100%。LRU2 只读 16 并发 478 万、混合 80/20 365 万，均 0 corrupt / 0 mismatch。说明：优化前后两次测量间隔中启动了 Docker/etcd，单线程基线从约 88 万降到约 52 万（环境因子约 0.6），跨环境绝对值不可直接比较，并发扩展趋势与 P99 改善明确。
-- **后续风险**：LRU 分片后各片独立淘汰，容量接近上限时命中率可能与单一大 LRU 略有差异；`OnEvicted` 回调可能并发执行，回调实现需线程安全；小容量（`MaxBytes < 1MB`）保持单分片。分布式动态 rebalance 一致性、`Server.Start` 停止信号问题仍待处理。
+- **后续风险**：LRU 分片后各片共享全局容量预算，淘汰按分片逐个进行；容量接近上限时淘汰结果可能与单一大 LRU 略有差异；`OnEvicted` 回调可能并发执行（已由后续记录修复）；小容量（`MaxBytes < 1MB` 或未设置）保持单分片。分布式动态 rebalance 一致性、`Server.Start` 停止信号问题仍待处理。
 - **关联**：`store/lru.go`、`store/lru_concurrency_test.go`、`group.go`。
 
 ### 2026-12-16：串行化 OnEvicted 回调，消除分片/分桶并发回调
 
 - **背景与问题**：上一条记录中 LRU 分片与既有的 LRU2 分桶都会在不同锁下调用 `OnEvicted`，导致同一 Store 的回调可能并发执行，使用方必须自行保证回调线程安全。该风险需要修复，允许为此付出一定性能代价。
 - **证据与根因**：LRU 各分片持有独立锁并在 `removeElement`/`Clear` 中直接调用 `shard.onEvicted`；LRU2 各桶在 `cache.put` 淘汰与 `delete` 时直接调用 `s.onEvicted`，不同分片/桶之间没有共享同步。
-- **方案与取舍**：LRU 在 `newLRUCache` 中创建一份带 `sync.Mutex` 的包装回调，所有分片与 `Clear` 共用该包装；LRU2 在 `lru2Store` 中新增 `evictMu` 与 `evictFn`，所有 `put`/`delete`/清理路径统一通过 `evictFn` 调用。锁顺序保持“分片/桶锁 → 回调锁”，回调仍不得调用同一个 Store 的方法（包括 `Close`）。代价是淘汰密集且回调较慢时写入吞吐下降。
+- **方案与取舍**：LRU 在 `newLRUCache` 中创建一份带 `sync.Mutex` 的包装回调，所有分片与 `Clear` 共用该包装；LRU2 在 `lru2Store` 中新增 `evictMu` 与 `evictFn`，所有 `put`/`delete`/清理路径统一通过 `evictFn` 调用。回调锁使用 `defer` 释放，避免回调 panic 时永久持锁。锁顺序保持“分片/桶锁 → 回调锁”，回调仍不得调用同一个 Store 的方法（包括 `Close`）。代价是淘汰密集且回调较慢时写入吞吐下降。
 - **验证**：新增 `TestLRUOnEvictedSerialized` 与 `TestLRU2OnEvictedSerialized`，在并发写入触发多分片/多桶淘汰时于回调内检测并发重叠；两测试重复运行 3 次通过，`go test ./... -count=1` 全部通过。该记录修订上一条中“回调可能并发执行”的结论；不同 Store 实例之间的回调仍可并发。
 - **后续风险**：回调仍在存储内部锁下同步执行，不可重入同一 Store 的 API；淘汰密集且回调耗时的场景写入延迟会上升。分布式动态 rebalance 一致性、`Server.Start` 停止信号问题仍待处理。
 - **关联**：`store/lru.go`、`store/lru2.go`、`store/store.go`、`cache.go`、`store/lru_concurrency_test.go`、`store/lru2_test.go`。

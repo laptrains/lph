@@ -46,8 +46,8 @@ func newLRU2Cache(opts Options) *lru2Store {
 		cb := opts.OnEvicted
 		s.evictFn = func(key string, value Value) {
 			s.evictMu.Lock()
+			defer s.evictMu.Unlock()
 			cb(key, value)
-			s.evictMu.Unlock()
 		}
 	}
 

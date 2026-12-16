@@ -213,3 +213,41 @@ func TestLRUOnEvictedSerialized(t *testing.T) {
 		t.Fatal("expected evictions to occur")
 	}
 }
+
+// TestLRULargeEntryNotEvictedByShardCap 验证分片后单个条目大于分片均分容量时不会被误淘汰，
+// 容量仍按全局 MaxBytes 预算执行，且 SetMaxBytes 对极小值也能正确触发淘汰。
+func TestLRULargeEntryNotEvictedByShardCap(t *testing.T) {
+	c := newLRUCache(Options{MaxBytes: 8 << 20, CleanupInterval: time.Hour})
+	defer c.Close()
+	if len(c.shards) < 2 {
+		t.Fatalf("expected multiple shards, got %d", len(c.shards))
+	}
+	key := "large-key"
+	value := sizedTestValue(6 << 20) // 6MB，大于单分片均分容量 512KB
+	if err := c.Set(key, value); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := c.Get(key); !ok || got != value {
+		t.Fatalf("large entry not retained: got=%v ok=%v", got, ok)
+	}
+	if used := c.UsedBytes(); used > 8<<20 {
+		t.Fatalf("UsedBytes = %d; want <= %d", used, 8<<20)
+	}
+
+	// 再写入一个 4MB，总占用超过 8MB，应按全局容量淘汰
+	if err := c.Set("large-key-2", sizedTestValue(4<<20)); err != nil {
+		t.Fatal(err)
+	}
+	if used := c.UsedBytes(); used > 8<<20 {
+		t.Fatalf("UsedBytes after overflow = %d; want <= %d", used, 8<<20)
+	}
+	if c.Len() == 0 {
+		t.Fatal("all entries evicted after overflow")
+	}
+
+	// 极小容量设置不应因“分片容量为 0 被当作无限制”而失效
+	c.SetMaxBytes(8)
+	if used := c.UsedBytes(); used > 8 {
+		t.Fatalf("UsedBytes after SetMaxBytes(8) = %d; want <= 8", used)
+	}
+}
