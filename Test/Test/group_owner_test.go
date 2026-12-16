@@ -53,6 +53,9 @@ func newOwnerTestGroup(name string, getter Getter, picker PeerPicker) *Group {
 	return g
 }
 
+// TestNonOwnerRoutesBeforeLocalCache 验证非 owner 节点处理 Get/Set/Delete 时，
+// 会先按哈希环把请求路由到 owner，而不是直接使用本地缓存：
+// 即使本地存在过期副本，也必须以 owner 的数据为准，且非 owner 不保留本地写入副本。
 func TestNonOwnerRoutesBeforeLocalCache(t *testing.T) {
 	ctx := context.Background()
 	owner := newOwnerTestGroup("owner", GetterFunc(func(context.Context, string) ([]byte, error) { return []byte("source"), nil }), ownerPicker{self: true, ok: true})
@@ -85,6 +88,9 @@ func TestNonOwnerRoutesBeforeLocalCache(t *testing.T) {
 	}
 }
 
+// TestRemoteOwnerFailureDoesNotAcknowledgeOrLoadLocally 验证远程 owner 不可用时采用 fail-closed：
+// Set/Get/Delete 都必须把 owner 的错误原样返回，非 owner 既不能回退到本地回源加载，
+// 也不能在本地写入或确认写成功。
 func TestRemoteOwnerFailureDoesNotAcknowledgeOrLoadLocally(t *testing.T) {
 	ctx := context.Background()
 	failed := errors.New("owner unavailable")
@@ -111,6 +117,9 @@ func TestRemoteOwnerFailureDoesNotAcknowledgeOrLoadLocally(t *testing.T) {
 	}
 }
 
+// TestUnknownOwnerFailsClosed 验证当 PeerPicker 无法确定 owner
+// （既不是自己、也没有可用 peer）时，操作直接失败返回错误，
+// 而不是静默回退到本地加载或本地写入。
 func TestUnknownOwnerFailsClosed(t *testing.T) {
 	g := newOwnerTestGroup("unknown", GetterFunc(func(context.Context, string) ([]byte, error) { t.Fatal("must not load"); return nil, nil }), ownerPicker{})
 	defer g.Close()
@@ -119,6 +128,9 @@ func TestUnknownOwnerFailsClosed(t *testing.T) {
 	}
 }
 
+// TestForwardedRequestRejectsOwnerMismatch 验证带有转发标记（x-kama-forwarded）的请求
+// 到达并非 owner 的节点时，Server 的 Get/Set/Delete 都返回 gRPC FailedPrecondition，
+// 防止请求被错误节点处理或在节点间转发成环。
 func TestForwardedRequestRejectsOwnerMismatch(t *testing.T) {
 	g := newOwnerTestGroup("mismatch", GetterFunc(func(context.Context, string) ([]byte, error) {
 		t.Fatal("mismatched node must not load source")
@@ -138,6 +150,8 @@ func TestForwardedRequestRejectsOwnerMismatch(t *testing.T) {
 	}
 }
 
+// TestOwnerSetDoesNotLoseToInFlightLoad 验证 owner 节点上正在进行的回源加载不会覆盖显式写入：
+// Set 必须等待在途的 Get 加载结束后再写入，最终值应为 Set 写入的 "new" 而非回源得到的旧值 "old"。
 func TestOwnerSetDoesNotLoseToInFlightLoad(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
@@ -171,11 +185,28 @@ func TestOwnerSetDoesNotLoseToInFlightLoad(t *testing.T) {
 	}
 }
 
+// TestPickerRecognizesSelfWithoutClientConnection 验证 ClientPicker 仅凭哈希环与 selfAddr 的匹配，
+// 就能把当前节点识别为 self（ok=true, self=true），无需任何已建立的 gRPC 客户端连接。
 func TestPickerRecognizesSelfWithoutClientConnection(t *testing.T) {
 	picker := &ClientPicker{selfAddr: "self", consHash: consistenthash.New(), clients: map[string]*Client{}}
 	if err := picker.consHash.Add("self"); err != nil {
 		t.Fatal(err)
 	}
+	_, ok, self := picker.PickPeer("k")
+	if !ok || !self {
+		t.Fatalf("PickPeer = ok=%v self=%v; want true,true", ok, self)
+	}
+}
+
+// TestNewPickerHashIncludesSelf 验证 NewClientPicker 初始化哈希环时会把自身地址加入环，
+// 避免每个节点都认为所有 key 归其他节点所有、转发后被拒绝。
+func TestNewPickerHashIncludesSelf(t *testing.T) {
+	m, err := newPickerHash("self")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	picker := &ClientPicker{selfAddr: "self", consHash: m, clients: map[string]*Client{}}
 	_, ok, self := picker.PickPeer("k")
 	if !ok || !self {
 		t.Fatalf("PickPeer = ok=%v self=%v; want true,true", ok, self)

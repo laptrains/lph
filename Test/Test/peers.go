@@ -32,14 +32,15 @@ type Peer interface {
 
 // ClientPicker 实现了PeerPicker接口
 type ClientPicker struct {
-	selfAddr string
-	svcName  string
-	mu       sync.RWMutex
-	consHash *consistenthash.Map
-	clients  map[string]*Client
-	etcdCli  *clientv3.Client
-	ctx      context.Context
-	cancel   context.CancelFunc
+	selfAddr   string
+	svcName    string
+	hashConfig *consistenthash.Config
+	mu         sync.RWMutex
+	consHash   *consistenthash.Map
+	clients    map[string]*Client
+	etcdCli    *clientv3.Client
+	ctx        context.Context
+	cancel     context.CancelFunc
 }
 
 // PickerOption 定义配置选项
@@ -49,6 +50,13 @@ type PickerOption func(*ClientPicker)
 func WithServiceName(name string) PickerOption {
 	return func(p *ClientPicker) {
 		p.svcName = name
+	}
+}
+
+// WithHashConfig 设置一致性哈希环配置（如虚拟节点数或负载均衡阈值）。
+func WithHashConfig(cfg *consistenthash.Config) PickerOption {
+	return func(p *ClientPicker) {
+		p.hashConfig = cfg
 	}
 }
 
@@ -63,6 +71,18 @@ func (p *ClientPicker) PrintPeers() {
 	}
 }
 
+// newPickerHash 创建包含自身地址的一致性哈希环，确保本节点能负责部分 key。
+func newPickerHash(selfAddr string, opts ...consistenthash.Option) (*consistenthash.Map, error) {
+	m := consistenthash.New(opts...)
+	if selfAddr != "" {
+		if err := m.Add(selfAddr); err != nil {
+			m.Close()
+			return nil, err
+		}
+	}
+	return m, nil
+}
+
 // NewClientPicker 创建新的ClientPicker实例
 func NewClientPicker(addr string, opts ...PickerOption) (*ClientPicker, error) {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -70,7 +90,6 @@ func NewClientPicker(addr string, opts ...PickerOption) (*ClientPicker, error) {
 		selfAddr: addr,
 		svcName:  defaultSvcName,
 		clients:  make(map[string]*Client),
-		consHash: consistenthash.New(),
 		ctx:      ctx,
 		cancel:   cancel,
 	}
@@ -78,6 +97,17 @@ func NewClientPicker(addr string, opts ...PickerOption) (*ClientPicker, error) {
 	for _, opt := range opts {
 		opt(picker)
 	}
+
+	var ringOpts []consistenthash.Option
+	if picker.hashConfig != nil {
+		ringOpts = append(ringOpts, consistenthash.WithConfig(picker.hashConfig))
+	}
+	hashRing, err := newPickerHash(addr, ringOpts...)
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("failed to init hash ring: %v", err)
+	}
+	picker.consHash = hashRing
 
 	cli, err := clientv3.New(clientv3.Config{
 		Endpoints:   registry.DefaultConfig.Endpoints,
