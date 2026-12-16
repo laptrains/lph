@@ -1,7 +1,6 @@
 package store
 
 import (
-	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -10,7 +9,8 @@ import (
 type lru2Store struct {
 	locks       []sync.Mutex
 	caches      [][2]*cache
-	onEvicted   func(key string, value Value)
+	evictMu     sync.Mutex
+	evictFn     func(key string, value Value)
 	cleanupTick *time.Ticker
 	closeCh     chan struct{}
 	cleanupDone chan struct{}
@@ -36,11 +36,19 @@ func newLRU2Cache(opts Options) *lru2Store {
 	s := &lru2Store{
 		locks:       make([]sync.Mutex, mask+1),
 		caches:      make([][2]*cache, mask+1),
-		onEvicted:   opts.OnEvicted,
 		cleanupTick: time.NewTicker(opts.CleanupInterval),
 		closeCh:     make(chan struct{}),
 		cleanupDone: make(chan struct{}),
 		mask:        int32(mask),
+	}
+	// 所有桶共享同一把回调锁，保证 OnEvicted 串行执行，不会并发触发。
+	if opts.OnEvicted != nil {
+		cb := opts.OnEvicted
+		s.evictFn = func(key string, value Value) {
+			s.evictMu.Lock()
+			defer s.evictMu.Unlock()
+			cb(key, value)
+		}
 	}
 
 	for i := range s.caches {
@@ -67,13 +75,11 @@ func (s *lru2Store) Get(key string) (Value, bool) {
 		if expireAt > 0 && currentTime >= expireAt {
 			// 项目已过期，删除它
 			s.delete(key, idx)
-			fmt.Println("找到项目已过期，删除它")
 			return nil, false
 		}
 
 		// 项目有效，将其移至二级缓存
-		s.caches[idx][1].put(key, n1.v, expireAt, s.onEvicted)
-		fmt.Println("项目有效，将其移至二级缓存")
+		s.caches[idx][1].put(key, n1.v, expireAt, s.evictFn)
 		return n1.v, true
 	}
 
@@ -83,7 +89,6 @@ func (s *lru2Store) Get(key string) (Value, bool) {
 		if n2.expireAt > 0 && currentTime >= n2.expireAt {
 			// 项目已过期，删除它
 			s.delete(key, idx)
-			fmt.Println("找到项目已过期，删除它")
 			return nil, false
 		}
 
@@ -110,7 +115,7 @@ func (s *lru2Store) SetWithExpiration(key string, value Value, expiration time.D
 	defer s.locks[idx].Unlock()
 
 	// 放入一级缓存
-	s.caches[idx][0].put(key, value, expireAt, s.onEvicted)
+	s.caches[idx][0].put(key, value, expireAt, s.evictFn)
 
 	return nil
 }
@@ -353,11 +358,11 @@ func (s *lru2Store) delete(key string, idx int32) bool {
 	n2, s2, _ := s.caches[idx][1].del(key)
 	deleted := s1 > 0 || s2 > 0
 
-	if deleted && s.onEvicted != nil {
+	if deleted && s.evictFn != nil {
 		if n1 != nil && n1.v != nil {
-			s.onEvicted(key, n1.v)
+			s.evictFn(key, n1.v)
 		} else if n2 != nil && n2.v != nil {
-			s.onEvicted(key, n2.v)
+			s.evictFn(key, n2.v)
 		}
 	}
 

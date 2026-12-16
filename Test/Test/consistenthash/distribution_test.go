@@ -69,6 +69,9 @@ func ringShareCV(m *Map) float64 {
 	return math.Sqrt(sumSq/float64(len(shares))) / expected
 }
 
+// TestVirtualNodeDistribution 验证虚拟节点数量对 key 分布均匀度的影响：
+// 虚拟节点越多，各节点分到的 key 数变异系数（CV）越小；
+// 并断言默认虚拟节点数下 CV 和最大偏差都处于可接受范围内。
 func TestVirtualNodeDistribution(t *testing.T) {
 	const nodeNum = 10
 	const keyNum = 20000
@@ -106,6 +109,9 @@ func TestVirtualNodeDistribution(t *testing.T) {
 	}
 }
 
+// TestRebalanceKeepsRingValid 验证自动 rebalance 之后哈希环的内部一致性：
+// 各节点虚拟节点数在 [MinReplicas, MaxReplicas] 内、环长度等于虚拟节点总数、
+// 请求计数被重置，且 rebalance 后所有 key 仍能命中真实存在的节点。
 func TestRebalanceKeepsRingValid(t *testing.T) {
 	nodes := []string{"node-a", "node-b", "node-c", "node-d"}
 	m := newTestMap(DefaultConfig, nodes)
