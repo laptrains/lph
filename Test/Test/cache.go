@@ -30,7 +30,7 @@ type CacheOptions struct {
 	CapPerBucket uint16                              // 每个缓存桶的容量 (用于 LRU2)
 	Level2Cap    uint16                              // 二级缓存桶的容量 (用于 LRU2)
 	CleanupTime  time.Duration                       // 清理间隔
-	OnEvicted    func(key string, value store.Value) // 在存储锁内同步调用；不得调用同一缓存的方法，包括 Close
+	OnEvicted    func(key string, value store.Value) // 在存储锁内同步调用，串行执行；不得调用同一缓存的方法，包括 Close
 }
 
 // DefaultCacheOptions 返回默认的缓存配置

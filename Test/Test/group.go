@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -158,11 +157,17 @@ func (g *Group) Get(ctx context.Context, key string) (ByteView, error) {
 		return value, nil
 	}
 
+	// 快路径：缓存命中时无需获取 key 锁，避免热点 key 的并发读相互阻塞。
+	if view, ok := g.mainCache.Get(ctx, key); ok {
+		atomic.AddInt64(&g.stats.localHits, 1)
+		return view, nil
+	}
+
 	lock := g.keyLock(key)
 	lock.Lock()
 	defer lock.Unlock()
 
-	// 从本地缓存获取
+	// 加锁后再次检查，避免等待锁期间已有写入或回填
 	view, ok := g.mainCache.Get(ctx, key)
 	if ok {
 		atomic.AddInt64(&g.stats.localHits, 1)
@@ -259,9 +264,17 @@ func (g *Group) ownerFor(key string) (Peer, bool, error) {
 }
 
 func (g *Group) keyLock(key string) *sync.Mutex {
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(key))
-	return &g.keyLocks[h.Sum32()%uint32(len(g.keyLocks))]
+	// 与 fnv.New32a 相同的 FNV-1a 32 位哈希，直接对字符串计算以避免每次分配。
+	const (
+		offset32 = 2166136261
+		prime32  = 16777619
+	)
+	h := uint32(offset32)
+	for i := 0; i < len(key); i++ {
+		h ^= uint32(key[i])
+		h *= prime32
+	}
+	return &g.keyLocks[h%uint32(len(g.keyLocks))]
 }
 
 // Clear 清空缓存

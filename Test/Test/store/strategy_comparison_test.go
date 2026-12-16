@@ -8,7 +8,7 @@
 // 4. BenchmarkCacheComparisonLRU/LRU2 使用相同 key 集合、75% Get + 25% Set 的混合负载，
 //    分别跑 serial 与 parallel 子基准，比较 ns/op 与 allocs/op。
 //
-// 注意：lru2.go 的 Get 中仍有 fmt.Println 调试输出，benchmark 数字仅供参考。
+// 注：lru2.go 热路径的调试输出已移除，benchmark 数字可直接参考。
 package store
 
 import (
@@ -18,6 +18,9 @@ import (
 	"time"
 )
 
+// TestCacheStrategyComparison 对比 LRU 与 LRU2 抗扫描污染的能力：
+// 在相同容量（4 条）下先写入并读热 key，再灌入 20 个只写一次的扫描 key，
+// 断言 LRU2 的热点命中数明显高于 LRU，即 LRU2 的热点不易被扫描数据冲掉。
 func TestCacheStrategyComparison(t *testing.T) {
 	hotKeys := []string{"h0000", "h0001"}
 	scanKey := func(i int) string { return fmt.Sprintf("s%04d", i) }
@@ -77,6 +80,8 @@ func TestCacheStrategyComparison(t *testing.T) {
 	}
 }
 
+// BenchmarkCacheComparisonLRU 用统一的 benchCache 负载（1000 个 key，75% Get + 25% Set，
+// 串行与并行两种模式）测量普通 LRU 缓存的读写性能，作为与 LRU2 对比的基准。
 func BenchmarkCacheComparisonLRU(b *testing.B) {
 	benchCache(b, func() Store {
 		return newLRUCache(Options{
@@ -86,6 +91,8 @@ func BenchmarkCacheComparisonLRU(b *testing.B) {
 	})
 }
 
+// BenchmarkCacheComparisonLRU2 用与 BenchmarkCacheComparisonLRU 完全相同的负载测量 LRU2 的性能，
+// 便于在 ns/op 和 allocs/op 上与 LRU 做同条件对比。
 func BenchmarkCacheComparisonLRU2(b *testing.B) {
 	benchCache(b, func() Store {
 		return newLRU2Cache(Options{

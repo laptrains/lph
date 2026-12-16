@@ -6,21 +6,7 @@ import (
 	"time"
 )
 
-// lruCache 是基于标准库 list 的 LRU 缓存实现
-type lruCache struct {
-	mu              sync.RWMutex
-	list            *list.List                    // 双向链表，用于维护 LRU 顺序
-	items           map[string]*list.Element      // 键到链表节点的映射
-	expires         map[string]time.Time          // 过期时间映射
-	maxBytes        int64                         // 最大允许字节数
-	usedBytes       int64                         // 当前使用的字节数
-	onEvicted       func(key string, value Value) //回调
-	cleanupInterval time.Duration
-	cleanupTicker   *time.Ticker
-	closeCh         chan struct{} // 用于优雅关闭清理协程
-	cleanupDone     chan struct{}
-	closeOnce       sync.Once
-}
+const lruShardCountMax = 16
 
 // lruEntry 表示缓存中的一个条目
 type lruEntry struct {
@@ -28,23 +14,85 @@ type lruEntry struct {
 	value Value
 }
 
+// lruShard 是 LRU 缓存的一个分片，拥有独立的锁、链表、索引和容量。
+type lruShard struct {
+	mu        sync.RWMutex
+	list      *list.List
+	items     map[string]*list.Element
+	expires   map[string]time.Time
+	maxBytes  int64
+	usedBytes int64
+	onEvicted func(key string, value Value)
+}
+
+// lruCache 是按 key 分片的 LRU 缓存，用多个分片锁替代单一全局锁以提高并发读性能。
+type lruCache struct {
+	mu              sync.RWMutex // 仅保护 maxBytes 配置
+	shards          []*lruShard
+	mask            uint32
+	maxBytes        int64
+	cleanupInterval time.Duration
+	cleanupTicker   *time.Ticker
+	closeCh         chan struct{}
+	cleanupDone     chan struct{}
+	closeOnce       sync.Once
+}
+
+func lruShardCount(maxBytes int64) int {
+	// 小容量缓存保持单分片，避免每个分片容量过小导致过早淘汰。
+	if maxBytes > 0 && maxBytes < 1<<20 {
+		return 1
+	}
+	return lruShardCountMax
+}
+
+func splitMaxBytes(maxBytes int64, n int) (base, rem int64) {
+	if maxBytes <= 0 || n <= 0 {
+		return 0, 0
+	}
+	return maxBytes / int64(n), maxBytes % int64(n)
+}
+
 // newLRUCache 创建一个新的 LRU 缓存实例
 func newLRUCache(opts Options) *lruCache {
-	// 设置默认清理间隔
 	cleanupInterval := opts.CleanupInterval
 	if cleanupInterval <= 0 {
 		cleanupInterval = time.Minute
 	}
 
+	n := lruShardCount(opts.MaxBytes)
+	// 所有分片共享同一把回调锁，保证 OnEvicted 串行执行，不会并发触发。
+	var evictMu sync.Mutex
+	notify := opts.OnEvicted
+	if opts.OnEvicted != nil {
+		cb := opts.OnEvicted
+		notify = func(key string, value Value) {
+			evictMu.Lock()
+			cb(key, value)
+			evictMu.Unlock()
+		}
+	}
 	c := &lruCache{
-		list:            list.New(),
-		items:           make(map[string]*list.Element),
-		expires:         make(map[string]time.Time),
+		shards:          make([]*lruShard, n),
+		mask:            uint32(n - 1),
 		maxBytes:        opts.MaxBytes,
-		onEvicted:       opts.OnEvicted,
 		cleanupInterval: cleanupInterval,
 		closeCh:         make(chan struct{}),
 		cleanupDone:     make(chan struct{}),
+	}
+	base, rem := splitMaxBytes(opts.MaxBytes, n)
+	for i := range c.shards {
+		shardMax := base
+		if int64(i) < rem {
+			shardMax++
+		}
+		c.shards[i] = &lruShard{
+			list:      list.New(),
+			items:     make(map[string]*list.Element),
+			expires:   make(map[string]time.Time),
+			maxBytes:  shardMax,
+			onEvicted: notify,
+		}
 	}
 
 	// 启动定期清理协程
@@ -54,22 +102,31 @@ func newLRUCache(opts Options) *lruCache {
 	return c
 }
 
+func (c *lruCache) shardFor(key string) *lruShard {
+	return c.shards[uint32(hashBKRD(key))&c.mask]
+}
+
 // Get 获取缓存项，如果存在且未过期则返回
 func (c *lruCache) Get(key string) (Value, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	elem, ok := c.items[key]
+	return c.shardFor(key).get(key)
+}
+
+func (s *lruShard) get(key string) (Value, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	elem, ok := s.items[key]
 	if !ok {
 		return nil, false
 	}
 
 	// 检查是否过期
-	if expTime, hasExp := c.expires[key]; hasExp && time.Now().After(expTime) {
-		c.removeElement(elem)
+	if expTime, hasExp := s.expires[key]; hasExp && time.Now().After(expTime) {
+		s.removeElement(elem)
 		return nil, false
 	}
 
-	c.list.MoveToBack(elem)
+	s.list.MoveToBack(elem)
 	return elem.Value.(*lruEntry).value, true
 }
 
@@ -84,47 +141,50 @@ func (c *lruCache) SetWithExpiration(key string, value Value, expiration time.Du
 		c.Delete(key)
 		return nil
 	}
+	c.shardFor(key).setWithExpiration(key, value, expiration)
+	return nil
+}
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func (s *lruShard) setWithExpiration(key string, value Value, expiration time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-	// 计算过期时间
-	var expTime time.Time
 	if expiration > 0 {
-		expTime = time.Now().Add(expiration)
-		c.expires[key] = expTime
+		s.expires[key] = time.Now().Add(expiration)
 	} else {
-		delete(c.expires, key)
+		delete(s.expires, key)
 	}
 
 	// 如果键已存在，更新值
-	if elem, ok := c.items[key]; ok {
+	if elem, ok := s.items[key]; ok {
 		oldEntry := elem.Value.(*lruEntry)
-		c.usedBytes += int64(value.Len() - oldEntry.value.Len())
+		s.usedBytes += int64(value.Len() - oldEntry.value.Len())
 		oldEntry.value = value
-		c.list.MoveToBack(elem)
-		return nil
+		s.list.MoveToBack(elem)
+		return
 	}
 
 	// 添加新项
 	entry := &lruEntry{key: key, value: value}
-	elem := c.list.PushBack(entry)
-	c.items[key] = elem
-	c.usedBytes += int64(len(key) + value.Len())
+	elem := s.list.PushBack(entry)
+	s.items[key] = elem
+	s.usedBytes += int64(len(key) + value.Len())
 
-	// 检查是否需要淘汰旧项
-	c.evict()
-
-	return nil
+	// 按容量淘汰旧项；过期项由清理协程和 Get 惰性处理，避免每次 Set 全量扫描 expires
+	s.evictBySize()
 }
 
 // Delete 从缓存中删除指定键的项
 func (c *lruCache) Delete(key string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	return c.shardFor(key).delete(key)
+}
 
-	if elem, ok := c.items[key]; ok {
-		c.removeElement(elem)
+func (s *lruShard) delete(key string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if elem, ok := s.items[key]; ok {
+		s.removeElement(elem)
 		return true
 	}
 	return false
@@ -132,60 +192,64 @@ func (c *lruCache) Delete(key string) bool {
 
 // Clear 清空缓存
 func (c *lruCache) Clear() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	// 如果设置了回调函数，遍历所有项调用回调
-	if c.onEvicted != nil {
-		for _, elem := range c.items {
-			entry := elem.Value.(*lruEntry)
-			c.onEvicted(entry.key, entry.value)
+	for _, shard := range c.shards {
+		shard.mu.Lock()
+		// 如果设置了回调函数，遍历所有项调用回调
+		if shard.onEvicted != nil {
+			for _, elem := range shard.items {
+				entry := elem.Value.(*lruEntry)
+				shard.onEvicted(entry.key, entry.value)
+			}
 		}
+		shard.list.Init()
+		shard.items = make(map[string]*list.Element)
+		shard.expires = make(map[string]time.Time)
+		shard.usedBytes = 0
+		shard.mu.Unlock()
 	}
-
-	c.list.Init()
-	c.items = make(map[string]*list.Element)
-	c.expires = make(map[string]time.Time)
-	c.usedBytes = 0
 }
 
 // Len 返回缓存中的项数
 func (c *lruCache) Len() int {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.list.Len()
+	n := 0
+	for _, shard := range c.shards {
+		shard.mu.RLock()
+		n += shard.list.Len()
+		shard.mu.RUnlock()
+	}
+	return n
 }
 
-// removeElement 从缓存中删除元素，调用此方法前必须持有锁
-func (c *lruCache) removeElement(elem *list.Element) {
+// removeElement 从缓存中删除元素，调用此方法前必须持有分片锁
+func (s *lruShard) removeElement(elem *list.Element) {
 	entry := elem.Value.(*lruEntry)
-	c.list.Remove(elem)
-	delete(c.items, entry.key)
-	delete(c.expires, entry.key)
-	c.usedBytes -= int64(len(entry.key) + entry.value.Len())
+	s.list.Remove(elem)
+	delete(s.items, entry.key)
+	delete(s.expires, entry.key)
+	s.usedBytes -= int64(len(entry.key) + entry.value.Len())
 
-	if c.onEvicted != nil {
-		c.onEvicted(entry.key, entry.value)
+	if s.onEvicted != nil {
+		s.onEvicted(entry.key, entry.value)
 	}
 }
 
-// evict 清理过期和超出内存限制的缓存，调用此方法前必须持有锁
-func (c *lruCache) evict() {
-	// 先清理过期项
-	now := time.Now()
-	for key, expTime := range c.expires {
+// evictExpired 清理过期项，调用此方法前必须持有分片锁
+func (s *lruShard) evictExpired(now time.Time) {
+	for key, expTime := range s.expires {
 		if now.After(expTime) {
-			if elem, ok := c.items[key]; ok {
-				c.removeElement(elem)
+			if elem, ok := s.items[key]; ok {
+				s.removeElement(elem)
 			}
 		}
 	}
+}
 
-	// 再根据内存限制清理最久未使用的项
-	for c.maxBytes > 0 && c.usedBytes > c.maxBytes && c.list.Len() > 0 {
-		elem := c.list.Front() // 获取最久未使用的项（链表头部）
+// evictBySize 按内存限制清理最久未使用的项，调用此方法前必须持有分片锁
+func (s *lruShard) evictBySize() {
+	for s.maxBytes > 0 && s.usedBytes > s.maxBytes && s.list.Len() > 0 {
+		elem := s.list.Front() // 获取最久未使用的项（链表头部）
 		if elem != nil {
-			c.removeElement(elem)
+			s.removeElement(elem)
 		}
 	}
 }
@@ -196,9 +260,13 @@ func (c *lruCache) cleanupLoop() {
 	for {
 		select {
 		case <-c.cleanupTicker.C:
-			c.mu.Lock()
-			c.evict()
-			c.mu.Unlock()
+			now := time.Now()
+			for _, shard := range c.shards {
+				shard.mu.Lock()
+				shard.evictExpired(now)
+				shard.evictBySize()
+				shard.mu.Unlock()
+			}
 		case <-c.closeCh:
 			return
 		}
@@ -218,17 +286,21 @@ func (c *lruCache) Close() {
 
 // GetWithExpiration 获取缓存项及其剩余过期时间
 func (c *lruCache) GetWithExpiration(key string) (Value, time.Duration, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	return c.shardFor(key).getWithExpiration(key)
+}
 
-	elem, ok := c.items[key]
+func (s *lruShard) getWithExpiration(key string) (Value, time.Duration, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	elem, ok := s.items[key]
 	if !ok {
 		return nil, 0, false
 	}
 
 	// 检查是否过期
 	now := time.Now()
-	if expTime, hasExp := c.expires[key]; hasExp {
+	if expTime, hasExp := s.expires[key]; hasExp {
 		if now.After(expTime) {
 			// 已过期
 			return nil, 0, false
@@ -236,37 +308,39 @@ func (c *lruCache) GetWithExpiration(key string) (Value, time.Duration, bool) {
 
 		// 计算剩余过期时间
 		ttl := expTime.Sub(now)
-		c.list.MoveToBack(elem)
+		s.list.MoveToBack(elem)
 		return elem.Value.(*lruEntry).value, ttl, true
 	}
 
 	// 无过期时间
-	c.list.MoveToBack(elem)
+	s.list.MoveToBack(elem)
 	return elem.Value.(*lruEntry).value, 0, true
 }
 
 // GetExpiration 获取键的过期时间
 func (c *lruCache) GetExpiration(key string) (time.Time, bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	s := c.shardFor(key)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 
-	expTime, ok := c.expires[key]
+	expTime, ok := s.expires[key]
 	return expTime, ok
 }
 
 // UpdateExpiration 更新过期时间
 func (c *lruCache) UpdateExpiration(key string, expiration time.Duration) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	s := c.shardFor(key)
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-	if _, ok := c.items[key]; !ok {
+	if _, ok := s.items[key]; !ok {
 		return false
 	}
 
 	if expiration > 0 {
-		c.expires[key] = time.Now().Add(expiration)
+		s.expires[key] = time.Now().Add(expiration)
 	} else {
-		delete(c.expires, key)
+		delete(s.expires, key)
 	}
 
 	return true
@@ -274,9 +348,13 @@ func (c *lruCache) UpdateExpiration(key string, expiration time.Duration) bool {
 
 // UsedBytes 返回当前使用的字节数
 func (c *lruCache) UsedBytes() int64 {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.usedBytes
+	var total int64
+	for _, shard := range c.shards {
+		shard.mu.RLock()
+		total += shard.usedBytes
+		shard.mu.RUnlock()
+	}
+	return total
 }
 
 // MaxBytes 返回最大允许字节数
@@ -289,10 +367,20 @@ func (c *lruCache) MaxBytes() int64 {
 // SetMaxBytes 设置最大允许字节数并触发淘汰
 func (c *lruCache) SetMaxBytes(maxBytes int64) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	c.maxBytes = maxBytes
-	if maxBytes > 0 {
-		c.evict()
+	c.mu.Unlock()
+
+	base, rem := splitMaxBytes(maxBytes, len(c.shards))
+	for i, shard := range c.shards {
+		shardMax := base
+		if int64(i) < rem {
+			shardMax++
+		}
+		shard.mu.Lock()
+		shard.maxBytes = shardMax
+		if maxBytes > 0 {
+			shard.evictBySize()
+		}
+		shard.mu.Unlock()
 	}
 }

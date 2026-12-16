@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -15,7 +16,9 @@ func (v testValue) Len() int {
 	return len(v)
 }
 
-// 测试缓存基本操作
+// TestCacheBasic 覆盖底层 LRU 缓存的基本操作契约：
+// 初始化容量与链表结构、put/get 的返回值语义、更新值、删除（含“删除后节点仍在哈希表但已失效”的行为）、
+// 容量满时淘汰最早写入项、LRU 访问顺序维护，以及 walk 遍历的顺序和提前终止。
 func TestCacheBasic(t *testing.T) {
 	t.Run("初始化缓存", func(t *testing.T) {
 		c := Create(10)
@@ -235,7 +238,9 @@ func TestCacheBasic(t *testing.T) {
 	})
 }
 
-// 测试缓存容量限制和LRU替换策略
+// TestCacheLRUEviction 验证容量满时按 LRU 策略淘汰最少使用项：
+// 访问 key1 使其成为最近使用后，再写入第 4 项应淘汰最久未访问的 key2，
+// 其余 key 仍可命中，且只触发一次 OnEvicted 回调。
 func TestCacheLRUEviction(t *testing.T) {
 	var evictedKeys []string
 	onEvicted := func(key string, value Value) {
@@ -280,7 +285,7 @@ func TestCacheLRUEviction(t *testing.T) {
 	}
 }
 
-// 测试walk方法
+// TestCacheWalk 验证 walk 只遍历未被删除的项，并且回调返回 false 时能提前终止遍历。
 func TestCacheWalk(t *testing.T) {
 	c := Create(5)
 
@@ -316,7 +321,8 @@ func TestCacheWalk(t *testing.T) {
 	}
 }
 
-// 测试adjust方法
+// TestCacheAdjust 验证内部 adjust 方法能把指定节点在双向链表上正确移动到头部（最近使用）
+// 和尾部（最少使用），即 LRU 顺序调整的底层操作本身是正确的。
 func TestCacheAdjust(t *testing.T) {
 	c := Create(5)
 
@@ -345,7 +351,8 @@ func TestCacheAdjust(t *testing.T) {
 	}
 }
 
-// 测试lru2Store的基本接口
+// TestLRU2StoreBasicOperations 验证 LRU2 Store 对外基本接口：
+// Set/Get 的读写与更新语义、读取不存在的键返回 not found、Delete 对存在/不存在键的返回值。
 func TestLRU2StoreBasicOperations(t *testing.T) {
 	var evictedKeys []string
 	onEvicted := func(key string, value Value) {
@@ -449,7 +456,8 @@ func TestLRU2StoreLRUEviction(t *testing.T) {
 	}
 }
 
-// 测试过期时间
+// TestLRU2StoreExpiration 验证 SetWithExpiration 的过期语义：
+// 短期项到期后读取应 miss，长期项在同样时间后仍可命中。
 func TestLRU2StoreExpiration(t *testing.T) {
 	opts := Options{
 		BucketCount:     1,
@@ -495,7 +503,8 @@ func TestLRU2StoreExpiration(t *testing.T) {
 	}
 }
 
-// 测试LRU2Store的清理循环
+// TestLRU2StoreCleanupLoop 验证后台清理循环会按 CleanupInterval 清除已过期项，
+// 同时不会误删未过期项。
 func TestLRU2StoreCleanupLoop(t *testing.T) {
 	opts := Options{
 		BucketCount:     1,
@@ -537,6 +546,8 @@ func TestLRU2StoreCleanupLoop(t *testing.T) {
 	}
 }
 
+// TestLRU2CloseStopsCleanupLoop 验证 LRU2 的 Close 会等待正在执行的清理回调结束后才返回，
+// 且可重复调用（幂等），避免关闭与清理 goroutine 并发使用缓存导致竞态。
 func TestLRU2CloseStopsCleanupLoop(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
@@ -572,7 +583,7 @@ func TestLRU2CloseStopsCleanupLoop(t *testing.T) {
 	s.Close()
 }
 
-// 测试LRU2Store的Clear方法
+// TestLRU2StoreClear 验证 Clear 会清空所有条目：清空后 Len 归零，且此前写入的键都读不到。
 func TestLRU2StoreClear(t *testing.T) {
 	opts := Options{
 		BucketCount:     2,
@@ -612,7 +623,8 @@ func TestLRU2StoreClear(t *testing.T) {
 	}
 }
 
-// 测试_get内部方法
+// TestLRU2Store_Get 验证内部 _get 能分别从 L1（level 0）和 L2（level 1）取到值，
+// 并对不存在的键、已过期的键返回 status 0 / nil。
 func TestLRU2Store_Get(t *testing.T) {
 	opts := Options{
 		BucketCount:     1,
@@ -658,7 +670,8 @@ func TestLRU2Store_Get(t *testing.T) {
 	}
 }
 
-// 测试delete内部方法
+// TestLRU2StoreDelete 验证内部 delete 能删除 L1/L2 中指定桶的键并返回 true，
+// 每次删除都触发一次 OnEvicted 回调，删除不存在的键返回 false 且不触发回调。
 func TestLRU2StoreDelete(t *testing.T) {
 	var evictedKeys []string
 	onEvicted := func(key string, value Value) {
@@ -715,7 +728,9 @@ func TestLRU2StoreDelete(t *testing.T) {
 	}
 }
 
-// 测试并发操作
+// TestLRU2StoreConcurrent 验证 LRU2 Store 的线程安全性：
+// 多个 goroutine 各自对独立键集合并发执行 Set/Get/Delete 时数据不丢失、值正确，
+// 且最终条目数等于总写入数减去删除数（本测试无淘汰）。
 func TestLRU2StoreConcurrent(t *testing.T) {
 	opts := Options{
 		BucketCount: 8,
@@ -787,7 +802,9 @@ func TestLRU2StoreConcurrent(t *testing.T) {
 	}
 }
 
-// 测试缓存命中率统计
+// TestLRU2StoreHitRatio 验证命中结果的容量边界：
+// 50 个键按确定的哈希分到 4 个桶、每桶 L1 最多保留 10 个，
+// 读取 100 个键（50 存在 + 50 不存在）时，命中数应等于各桶实际保留数之和。
 func TestLRU2StoreHitRatio(t *testing.T) {
 	opts := Options{
 		BucketCount:     4,
@@ -834,7 +851,8 @@ func TestLRU2StoreHitRatio(t *testing.T) {
 	}
 }
 
-// 测试缓存容量增长和性能
+// BenchmarkLRU2StoreOperations 测量 LRU2 在预填充 5000 条数据后的性能：
+// 分别跑混合负载（75% Get + 25% Set）、纯 Get 和纯 Set 三个子基准。
 func BenchmarkLRU2StoreOperations(b *testing.B) {
 	opts := Options{
 		BucketCount:     16,
@@ -893,4 +911,43 @@ func contains(slice []string, str string) bool {
 		}
 	}
 	return false
+}
+
+// TestLRU2OnEvictedSerialized 验证多桶 LRU2 的 OnEvicted 回调不会跨桶并发执行。
+func TestLRU2OnEvictedSerialized(t *testing.T) {
+	var inFlight, overlapped, calls int32
+	s := newLRU2Cache(Options{
+		BucketCount:     8,
+		CapPerBucket:    4,
+		Level2Cap:       4,
+		CleanupInterval: time.Hour,
+		OnEvicted: func(string, Value) {
+			if atomic.AddInt32(&inFlight, 1) != 1 {
+				atomic.StoreInt32(&overlapped, 1)
+			}
+			atomic.AddInt32(&calls, 1)
+			time.Sleep(time.Millisecond)
+			atomic.AddInt32(&inFlight, -1)
+		},
+	})
+	defer s.Close()
+
+	var wg sync.WaitGroup
+	for w := 0; w < 8; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				_ = s.Set(fmt.Sprintf("k-%d-%d", w, i), testValue("v"))
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	if atomic.LoadInt32(&overlapped) != 0 {
+		t.Fatal("OnEvicted callback ran concurrently across buckets")
+	}
+	if atomic.LoadInt32(&calls) == 0 {
+		t.Fatal("expected evictions to occur")
+	}
 }
