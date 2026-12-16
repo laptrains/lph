@@ -72,8 +72,17 @@ func normalizeHashConfig(cfg *consistenthash.Config) *consistenthash.Config {
 	if out.MaxReplicas <= 0 {
 		out.MaxReplicas = def.MaxReplicas
 	}
+	if out.LoadBalanceThreshold <= 0 {
+		out.LoadBalanceThreshold = def.LoadBalanceThreshold
+	}
 	if out.MinReplicas > out.MaxReplicas {
 		out.MaxReplicas = out.MinReplicas
+	}
+	if out.DefaultReplicas < out.MinReplicas {
+		out.DefaultReplicas = out.MinReplicas
+	}
+	if out.DefaultReplicas > out.MaxReplicas {
+		out.DefaultReplicas = out.MaxReplicas
 	}
 	return &out
 }

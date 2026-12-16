@@ -241,8 +241,11 @@ func TestLRULargeEntryNotEvictedByShardCap(t *testing.T) {
 	if used := c.UsedBytes(); used > 8<<20 {
 		t.Fatalf("UsedBytes after overflow = %d; want <= %d", used, 8<<20)
 	}
-	if c.Len() == 0 {
-		t.Fatal("all entries evicted after overflow")
+	if got, ok := c.Get("large-key-2"); !ok || got != sizedTestValue(4<<20) {
+		t.Fatalf("newest entry should be retained: got=%v ok=%v", got, ok)
+	}
+	if _, ok := c.Get(key); ok {
+		t.Fatal("oldest large entry should be evicted under global capacity")
 	}
 
 	// 极小容量设置不应因“分片容量为 0 被当作无限制”而失效

@@ -34,7 +34,8 @@ type lruCache struct {
 	mask            uint32
 	maxBytes        int64
 	usedBytes       atomic.Int64
-	evictSchedMu    sync.Mutex // 串行化跨分片容量淘汰，避免并发重复淘汰
+	evictSchedMu    sync.Mutex   // 串行化跨分片容量淘汰，避免并发重复淘汰
+	evictCursor     atomic.Uint32 // 跨分片淘汰轮询起点
 	cleanupInterval time.Duration
 	cleanupTicker   *time.Ticker
 	closeCh         chan struct{}
@@ -140,12 +141,12 @@ func (c *lruCache) SetWithExpiration(key string, value Value, expiration time.Du
 		return nil
 	}
 	shard := c.shardFor(key)
-	shard.setWithExpiration(key, value, expiration)
-	c.evictIfNeeded(shard)
+	elem := shard.setWithExpiration(key, value, expiration)
+	c.evictIfNeeded(elem, shard)
 	return nil
 }
 
-func (s *lruShard) setWithExpiration(key string, value Value, expiration time.Duration) {
+func (s *lruShard) setWithExpiration(key string, value Value, expiration time.Duration) *list.Element {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -163,7 +164,7 @@ func (s *lruShard) setWithExpiration(key string, value Value, expiration time.Du
 		s.cache.usedBytes.Add(delta)
 		oldEntry.value = value
 		s.list.MoveToBack(elem)
-		return
+		return elem
 	}
 
 	// 添加新项
@@ -173,6 +174,7 @@ func (s *lruShard) setWithExpiration(key string, value Value, expiration time.Du
 	size := int64(len(key) + value.Len())
 	s.usedBytes += size
 	s.cache.usedBytes.Add(size)
+	return elem
 }
 
 // Delete 从缓存中删除指定键的项
@@ -250,41 +252,65 @@ func (s *lruShard) evictExpired(now time.Time) {
 }
 
 // evictIfNeeded 在全局已用字节超过 maxBytes 时逐个淘汰最久未使用的项。
-// 优先从触发写入的分片淘汰，必要时再遍历其他分片；一次只持有一个分片锁。
-func (c *lruCache) evictIfNeeded(hint *lruShard) {
-	if c.maxBytesValue() <= 0 || c.usedBytes.Load() <= c.maxBytesValue() {
+// 优先从触发写入的分片淘汰，但避免立即淘汰刚写入的元素（protected）；
+// 必要时轮询其他分片，只有其他分片都没有可淘汰项时才淘汰 protected 自身。
+func (c *lruCache) evictIfNeeded(protected *list.Element, hint *lruShard) {
+	maxBytes := c.maxBytesValue()
+	if maxBytes <= 0 || c.usedBytes.Load() <= maxBytes {
 		return
 	}
 	c.evictSchedMu.Lock()
 	defer c.evictSchedMu.Unlock()
 	for {
-		maxBytes := c.maxBytesValue()
+		maxBytes = c.maxBytesValue()
 		if maxBytes <= 0 || c.usedBytes.Load() <= maxBytes {
 			return
 		}
 		evicted := false
 		if hint != nil {
 			hint.mu.Lock()
-			if elem := hint.list.Front(); elem != nil {
-				hint.removeElement(elem)
-				evicted = true
+			if c.usedBytes.Load() > maxBytes {
+				if front := hint.list.Front(); front != nil && front != protected {
+					hint.removeElement(front)
+					evicted = true
+				}
 			}
 			hint.mu.Unlock()
 		}
 		if evicted {
 			continue
 		}
-		for _, shard := range c.shards {
+		start := int(c.evictCursor.Add(1)-1) % len(c.shards)
+		for i := 0; i < len(c.shards); i++ {
+			shard := c.shards[(start+i)%len(c.shards)]
+			if shard == hint {
+				continue
+			}
 			shard.mu.Lock()
-			elem := shard.list.Front()
-			if elem != nil {
-				shard.removeElement(elem)
-				evicted = true
+			if c.usedBytes.Load() > maxBytes {
+				if front := shard.list.Front(); front != nil && front != protected {
+					shard.removeElement(front)
+					evicted = true
+				}
 			}
 			shard.mu.Unlock()
 			if evicted {
 				break
 			}
+		}
+		if evicted {
+			continue
+		}
+		// 其他分片都没有可淘汰项时，才允许淘汰受保护的新元素本身。
+		if hint != nil {
+			hint.mu.Lock()
+			if c.usedBytes.Load() > maxBytes {
+				if front := hint.list.Front(); front != nil {
+					hint.removeElement(front)
+					evicted = true
+				}
+			}
+			hint.mu.Unlock()
 		}
 		if !evicted {
 			return
@@ -398,5 +424,5 @@ func (c *lruCache) SetMaxBytes(maxBytes int64) {
 	c.mu.Lock()
 	c.maxBytes = maxBytes
 	c.mu.Unlock()
-	c.evictIfNeeded(nil)
+	c.evictIfNeeded(nil, nil)
 }

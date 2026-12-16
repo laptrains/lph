@@ -227,7 +227,8 @@ func TestNormalizeHashConfig(t *testing.T) {
 	}
 	def := consistenthash.DefaultConfig
 	if got.HashFunc == nil || got.DefaultReplicas != def.DefaultReplicas ||
-		got.MinReplicas != def.MinReplicas || got.MaxReplicas != def.MaxReplicas {
+		got.MinReplicas != def.MinReplicas || got.MaxReplicas != def.MaxReplicas ||
+		got.LoadBalanceThreshold != def.LoadBalanceThreshold {
 		t.Fatalf("defaults not filled: %+v", *got)
 	}
 	orig.DefaultReplicas = 999
@@ -237,7 +238,13 @@ func TestNormalizeHashConfig(t *testing.T) {
 
 	bad := &consistenthash.Config{DefaultReplicas: 8, MinReplicas: 20, MaxReplicas: 10}
 	fixed := normalizeHashConfig(bad)
-	if fixed == nil || fixed.MinReplicas != 20 || fixed.MaxReplicas != 20 {
+	if fixed == nil || fixed.MinReplicas != 20 || fixed.MaxReplicas != 20 || fixed.DefaultReplicas != 20 {
 		t.Fatalf("min/max not normalized: %+v", fixed)
+	}
+
+	clamp := &consistenthash.Config{DefaultReplicas: 500, MinReplicas: 10, MaxReplicas: 200}
+	clamped := normalizeHashConfig(clamp)
+	if clamped == nil || clamped.DefaultReplicas != 200 {
+		t.Fatalf("default replicas not clamped: %+v", clamped)
 	}
 }

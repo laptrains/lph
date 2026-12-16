@@ -79,8 +79,8 @@
 - **背景与问题**：LRU 的 `Get` 使用全局写锁，单机并发读无法随并发扩展（16 并发约 85 万 QPS，64 并发 P99 约 928µs）；`lruCache.SetWithExpiration` 每次写入都会全量扫描 `expires` 表；`Group.Get` 命中缓存也要获取 key 锁；`Group.keyLock` 每次调用都会分配哈希对象和字节切片。
 - **证据与根因**：`lruCache.mu` 本身已是 `sync.RWMutex`，但 `Get` 命中需要 `MoveToBack`、过期需要删除节点，属于写操作，不能直接降级为 `RLock`；并发瓶颈来自所有 key 共用一把锁。`evict()` 在每次 Set 时遍历整个 `expires` map，设置过期时间的缓存写入复杂度为 O(n)。`keyLock` 中的 `fnv.New32a()` 与 `[]byte(key)` 产生每次操作的分配。
 - **方案与取舍**：
-  1. `store/lru.go` 改为按 key 分片（16 片，`MaxBytes <= 0` 或 `< 1MB` 时保持单分片），每片独立 `RWMutex`、链表、map、expires；Get 仍持分片写锁以保持精确 LRU 语义。容量由全局 `usedBytes` 原子计数统一计量，超出 `MaxBytes` 时优先从触发写入的分片淘汰、必要时遍历其他分片逐个淘汰，避免单个大对象因分片容量过小被误淘汰。
-  2. 将 `evict` 拆为 `evictExpired`（仅清理协程执行）和 `evictBySize`（Set/SetMaxBytes 执行），避免每次 Set 扫描全部过期项；过期项由清理协程与 Get 惰性处理。
+  1. `store/lru.go` 改为按 key 分片（16 片，`MaxBytes <= 0` 或 `< 1MB` 时保持单分片），每片独立 `RWMutex`、链表、map、expires；Get 仍持分片写锁以保持精确 LRU 语义。容量由全局 `usedBytes` 原子计数统一计量，超出 `MaxBytes` 时优先从触发写入的分片淘汰旧项（避免立即淘汰刚写入的新元素），必要时轮询其他分片逐个淘汰；避免单个大对象因分片容量过小被误淘汰。
+  2. 将过期清理与容量淘汰拆开：`evictExpired` 仅在清理协程按分片扫描 `expires`；容量淘汰由 `evictIfNeeded` 在 Set/SetMaxBytes 后按全局 `usedBytes` 触发，Set 不再扫描全部过期项；过期项由清理协程与 Get 惰性处理。
   3. `Group.Get` 命中走不加 `keyLock` 的快路径，未命中时再加锁并 double-check；`Group.keyLock` 改为内联 FNV-1a 32 位哈希，去掉分配。
   4. 更新 `TestLRUCloseWaitsForCleanup`、`TestLRUGetWithExpirationUsesExclusiveLock` 以访问分片锁，新增 `TestLRUShardedConcurrentOperations`、`TestLRULargeEntryNotEvictedByShardCap`。
 - **验证**：`go test ./... -count=1` 全部通过。1M key × 1KB 本机压测：LRU 只读 16 并发 QPS 从 85.4 万提升到 347 万（P99 从 321.6µs 降到 58.0µs），混合 80/20 从 77.1 万提升到 289 万（P99 341.2µs→58.4µs），并发梯度 c=1/4/16/64 为 52 万/250 万/347 万/495 万（优化前为 87.5 万/90.6 万/85.4 万/78.5 万）；采样校验 0 corrupt、写后读 10 万 0 mismatch、命中率 100%。LRU2 只读 16 并发 478 万、混合 80/20 365 万，均 0 corrupt / 0 mismatch。说明：优化前后两次测量间隔中启动了 Docker/etcd，单线程基线从约 88 万降到约 52 万（环境因子约 0.6），跨环境绝对值不可直接比较，并发扩展趋势与 P99 改善明确。
